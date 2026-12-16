@@ -14,8 +14,8 @@ glommio-actors = { path = "../glommio-actors/glommio-actors", features = ["strea
 glommio = { git = "https://github.com/glommio/glommio", branch = "main" }
 
 actix = "0.13.6"
-kameo = "0.22.2"
-ractor = "0.16.6"
+kameo = { version = "0.22.2", default-features = false, features = ["macros"] }
+ractor = { version = "0.16.6", default-features = false, features = ["tokio_runtime"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 clap = { version = "4", features = ["derive"] }

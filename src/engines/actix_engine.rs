@@ -11,18 +11,31 @@ use std::{
 };
 
 use actix::prelude::*;
+use actor_core::{HashPartitioner, Partitioner};
 use hdrhistogram::Histogram;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::{
-    BACKPRESSURE_MAILBOX_CAP, BURST_MSGS, BenchRecord, DeterministicRng, ENTITY_COUNT,
+    BURST_MSGS, BenchRecord, DeterministicRng, ENTITY_COUNT,
     ENTITY_OPS_PER_WORKER, EntityOp, FANIN_MSGS_PER_PRODUCER, GroupId, LOCAL_MAILBOX_CAP,
     MULTICORE_MAILBOX_CAP, MULTICORE_WORKERS, MeasureConfig, RING_ACTORS, RING_HOPS,
     RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_MAILBOX_CAP, RING_MULTI_TOKENS,
     SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY, TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS,
-    TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit, generate_entity_schedule, measure_sync,
+    TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit, generate_entity_schedule, measure_async,
     summarize_histogram,
 };
+
+async fn wait_live_zero(live: &AtomicUsize, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if live.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
 
 // ============================================================================
 // Benchmark Actors & Messages
@@ -104,12 +117,21 @@ impl Message for RingToken {
 struct RingActor {
     next: Option<Addr<RingActor>>,
     cap: usize,
+    live_counter: Option<(Arc<AtomicUsize>, Arc<Notify>)>,
 }
 
 impl Actor for RingActor {
     type Context = Context<Self>;
     fn started(&mut self, ctx: &mut Self::Context) {
         ctx.set_mailbox_capacity(self.cap);
+    }
+
+    fn stopped(&mut self, _ctx: &mut Self::Context) {
+        if let Some((cnt, notify)) = &self.live_counter
+            && cnt.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            notify.notify_one();
+        }
     }
 }
 
@@ -222,7 +244,7 @@ pub fn run_group(group: GroupId) -> Vec<BenchRecord> {
             GroupId::Backpressure,
             "backpressure_cap64_slow_consumer_20k",
             "actix",
-            &format!("bounded({BACKPRESSURE_MAILBOX_CAP}) / do_send bypasses"),
+            "unbounded (do_send)",
             MULTICORE_WORKERS,
             "Addr::do_send bypasses capacity; no async bounded fire-and-forget tell",
         )],
@@ -239,159 +261,132 @@ fn bench_local() -> Vec<BenchRecord> {
     let sys = System::new();
     sys.block_on(async {
         let mut records = Vec::new();
-        let mb_label = format!("cap({LOCAL_MAILBOX_CAP}) / do_send");
+        let mb_do_send = "unbounded (do_send)";
 
         // 1. local_tell_burst_10k
         {
+            let live = Arc::new(AtomicUsize::new(1));
+            let notify = Arc::new(Notify::new());
             let addr = CounterActor {
                 sum: 0,
                 cap: LOCAL_MAILBOX_CAP,
-                live_counter: None,
+                live_counter: Some((Arc::clone(&live), Arc::clone(&notify))),
             }
             .start();
             let expected_step = burst_expected_sum(BURST_MSGS);
             let mut cumulative = 0u64;
-            let mut samples = Vec::new();
-            let cfg = MeasureConfig::STANDARD;
-            for _ in 0..cfg.warmup_rounds {
-                cumulative = cumulative.wrapping_add(expected_step);
-                for i in 0..BURST_MSGS {
-                    addr.do_send(Add(black_box(i)));
-                }
-                let sum = addr.send(Read).await.unwrap();
-                assert_eq!(sum, cumulative);
-            }
-            let total_start = Instant::now();
-            let mut last = 0u64;
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                cumulative = cumulative.wrapping_add(expected_step);
-                let t0 = Instant::now();
-                for i in 0..BURST_MSGS {
-                    addr.do_send(Add(black_box(i)));
-                }
-                let sum = addr.send(Read).await.unwrap();
-                let ns = (t0.elapsed().as_nanos() as f64).max(1.0);
-                assert_eq!(sum, cumulative);
-                last = sum;
-                samples.push(ns);
-            }
+            records.push(
+                measure_async(
+                    GroupId::Local,
+                    "local_tell_burst_10k",
+                    "actix",
+                    mb_do_send,
+                    1,
+                    BURST_MSGS + 1,
+                    "msg/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("do_send bypasses mailbox cap")),
+                    || {
+                        cumulative = cumulative.wrapping_add(expected_step);
+                        let expected = cumulative;
+                        let a = addr.clone();
+                        async move {
+                            for i in 0..BURST_MSGS {
+                                a.do_send(Add(black_box(i)));
+                            }
+                            let sum = a.send(Read).await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
             addr.do_send(StopSelf);
-            records.push(crate::summarize_samples(
-                GroupId::Local,
-                "local_tell_burst_10k",
-                "actix",
-                &mb_label,
-                1,
-                BURST_MSGS + 1,
-                "msg/s",
-                &mut samples,
-                last,
-                Some(String::from("do_send bypasses mailbox cap")),
-            ));
+            drop(addr);
+            wait_live_zero(&live, &notify).await;
         }
 
         // 2. local_ask_ping_pong
         {
             const ASKS: u64 = 1_000;
+            let live = Arc::new(AtomicUsize::new(1));
+            let notify = Arc::new(Notify::new());
             let addr = CounterActor {
                 sum: 1,
                 cap: LOCAL_MAILBOX_CAP,
-                live_counter: None,
+                live_counter: Some((Arc::clone(&live), Arc::clone(&notify))),
             }
             .start();
-            let cfg = MeasureConfig::STANDARD;
-            for _ in 0..cfg.warmup_rounds {
-                for _ in 0..ASKS {
-                    assert_eq!(addr.send(Read).await.unwrap(), 1);
-                }
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                let mut acc = 0u64;
-                for _ in 0..ASKS {
-                    acc += addr.send(Read).await.unwrap();
-                }
-                let ns = (t0.elapsed().as_nanos() as f64).max(1.0);
-                assert_eq!(acc, ASKS);
-                samples.push(ns);
-            }
+            records.push(
+                measure_async(
+                    GroupId::Local,
+                    "local_ask_ping_pong",
+                    "actix",
+                    &format!("bounded({LOCAL_MAILBOX_CAP})"),
+                    1,
+                    ASKS,
+                    "asks/s",
+                    MeasureConfig::STANDARD,
+                    None,
+                    || {
+                        let a = addr.clone();
+                        async move {
+                            let mut acc = 0u64;
+                            for _ in 0..ASKS {
+                                acc += a.send(Read).await.unwrap();
+                            }
+                            assert_eq!(acc, ASKS);
+                            acc
+                        }
+                    },
+                )
+                .await,
+            );
             addr.do_send(StopSelf);
-            records.push(crate::summarize_samples(
-                GroupId::Local,
-                "local_ask_ping_pong",
-                "actix",
-                &format!("bounded({LOCAL_MAILBOX_CAP})"),
-                1,
-                ASKS,
-                "asks/s",
-                &mut samples,
-                ASKS,
-                None,
-            ));
+            drop(addr);
+            wait_live_zero(&live, &notify).await;
         }
 
         // 3. local_spawn_teardown_1k
         {
-            let cfg = MeasureConfig::HEAVY;
-            let run_once = || async {
-                let live = Arc::new(AtomicUsize::new(SPAWN_TEARDOWN_ACTORS));
-                let notify = Arc::new(Notify::new());
-                let mut addrs = Vec::with_capacity(SPAWN_TEARDOWN_ACTORS);
-                for _ in 0..SPAWN_TEARDOWN_ACTORS {
-                    addrs.push(
-                        CounterActor {
-                            sum: 1,
-                            cap: LOCAL_MAILBOX_CAP,
-                            live_counter: Some((Arc::clone(&live), Arc::clone(&notify))),
+            records.push(
+                measure_async(
+                    GroupId::Local,
+                    "local_spawn_teardown_1k",
+                    "actix",
+                    &format!("bounded({LOCAL_MAILBOX_CAP})"),
+                    1,
+                    SPAWN_TEARDOWN_ACTORS as u64,
+                    "actors/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("waits for all 1k Actor::stopped() hooks")),
+                    || async {
+                        let live = Arc::new(AtomicUsize::new(SPAWN_TEARDOWN_ACTORS));
+                        let notify = Arc::new(Notify::new());
+                        let mut addrs = Vec::with_capacity(SPAWN_TEARDOWN_ACTORS);
+                        for _ in 0..SPAWN_TEARDOWN_ACTORS {
+                            addrs.push(
+                                CounterActor {
+                                    sum: 1,
+                                    cap: LOCAL_MAILBOX_CAP,
+                                    live_counter: Some((Arc::clone(&live), Arc::clone(&notify))),
+                                }
+                                .start(),
+                            );
                         }
-                        .start(),
-                    );
-                }
-                let v = addrs.last().unwrap().send(Read).await.unwrap();
-                assert_eq!(v, 1);
-                for a in &addrs {
-                    a.do_send(StopSelf);
-                }
-                drop(addrs);
-                while live.load(Ordering::Acquire) > 0 {
-                    notify.notified().await;
-                }
-                SPAWN_TEARDOWN_ACTORS as u64
-            };
-
-            for _ in 0..cfg.warmup_rounds {
-                let _ = run_once().await;
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                let _ = run_once().await;
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-            }
-            records.push(crate::summarize_samples(
-                GroupId::Local,
-                "local_spawn_teardown_1k",
-                "actix",
-                &format!("bounded({LOCAL_MAILBOX_CAP})"),
-                1,
-                SPAWN_TEARDOWN_ACTORS as u64,
-                "actors/s",
-                &mut samples,
-                SPAWN_TEARDOWN_ACTORS as u64,
-                Some(String::from("waits for all 1k Actor::stopped() hooks")),
-            ));
+                        let v = addrs.last().unwrap().send(Read).await.unwrap();
+                        assert_eq!(v, 1);
+                        for a in &addrs {
+                            a.do_send(StopSelf);
+                        }
+                        drop(addrs);
+                        wait_live_zero(&live, &notify).await;
+                        SPAWN_TEARDOWN_ACTORS as u64
+                    },
+                )
+                .await,
+            );
         }
 
         records
@@ -407,175 +402,183 @@ fn bench_multicore() -> Vec<BenchRecord> {
     sys.block_on(async {
         let arbiters: Vec<Arbiter> = (0..MULTICORE_WORKERS).map(|_| Arbiter::new()).collect();
         let mut records = Vec::new();
-        let mb_label = format!("cap({MULTICORE_MAILBOX_CAP}) / do_send");
+        let mb_do_send = "unbounded (do_send)";
 
         // 1. xcore_ask_rtt (driver -> Arbiter 1)
         {
             const ASKS: u64 = 500;
-            let target = spawn_on_arbiter(&arbiters[1], || CounterActor {
-                sum: 1,
-                cap: MULTICORE_MAILBOX_CAP,
-                live_counter: None,
+            let live = Arc::new(AtomicUsize::new(1));
+            let notify = Arc::new(Notify::new());
+            let target = spawn_on_arbiter(&arbiters[1], {
+                let l = Arc::clone(&live);
+                let n = Arc::clone(&notify);
+                move || CounterActor {
+                    sum: 1,
+                    cap: MULTICORE_MAILBOX_CAP,
+                    live_counter: Some((l, n)),
+                }
             })
             .await;
-            let cfg = MeasureConfig::STANDARD;
-            for _ in 0..cfg.warmup_rounds {
-                for _ in 0..ASKS {
-                    assert_eq!(target.send(Read).await.unwrap(), 1);
-                }
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                let mut acc = 0u64;
-                for _ in 0..ASKS {
-                    acc += target.send(Read).await.unwrap();
-                }
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-                assert_eq!(acc, ASKS);
-            }
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_ask_rtt",
+                    "actix",
+                    &format!("bounded({MULTICORE_MAILBOX_CAP})"),
+                    MULTICORE_WORKERS,
+                    ASKS,
+                    "asks/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("4 Arbiters, driver -> Arbiter 1")),
+                    || {
+                        let t = target.clone();
+                        async move {
+                            let mut acc = 0u64;
+                            for _ in 0..ASKS {
+                                acc += t.send(Read).await.unwrap();
+                            }
+                            assert_eq!(acc, ASKS);
+                            acc
+                        }
+                    },
+                )
+                .await,
+            );
             target.do_send(StopSelf);
-            records.push(crate::summarize_samples(
-                GroupId::Multicore,
-                "xcore_ask_rtt",
-                "actix",
-                &format!("bounded({MULTICORE_MAILBOX_CAP})"),
-                MULTICORE_WORKERS,
-                ASKS,
-                "asks/s",
-                &mut samples,
-                ASKS,
-                Some(String::from("4 Arbiters, driver -> Arbiter 1")),
-            ));
+            drop(target);
+            wait_live_zero(&live, &notify).await;
         }
 
         // 2. xcore_burst_10k
         {
-            let target = spawn_on_arbiter(&arbiters[1], || CounterActor {
-                sum: 0,
-                cap: MULTICORE_MAILBOX_CAP,
-                live_counter: None,
+            let live = Arc::new(AtomicUsize::new(1));
+            let notify = Arc::new(Notify::new());
+            let target = spawn_on_arbiter(&arbiters[1], {
+                let l = Arc::clone(&live);
+                let n = Arc::clone(&notify);
+                move || CounterActor {
+                    sum: 0,
+                    cap: MULTICORE_MAILBOX_CAP,
+                    live_counter: Some((l, n)),
+                }
             })
             .await;
             let expected_step = burst_expected_sum(BURST_MSGS);
             let mut cumulative = 0u64;
-            let cfg = MeasureConfig::STANDARD;
-            for _ in 0..cfg.warmup_rounds {
-                cumulative = cumulative.wrapping_add(expected_step);
-                for i in 0..BURST_MSGS {
-                    target.do_send(Add(black_box(i)));
-                }
-                assert_eq!(target.send(Read).await.unwrap(), cumulative);
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            let mut last = 0u64;
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                cumulative = cumulative.wrapping_add(expected_step);
-                let t0 = Instant::now();
-                for i in 0..BURST_MSGS {
-                    target.do_send(Add(black_box(i)));
-                }
-                let sum = target.send(Read).await.unwrap();
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-                assert_eq!(sum, cumulative);
-                last = sum;
-            }
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_burst_10k",
+                    "actix",
+                    mb_do_send,
+                    MULTICORE_WORKERS,
+                    BURST_MSGS + 1,
+                    "msg/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("do_send bypasses mailbox cap")),
+                    || {
+                        cumulative = cumulative.wrapping_add(expected_step);
+                        let expected = cumulative;
+                        let t = target.clone();
+                        async move {
+                            for i in 0..BURST_MSGS {
+                                t.do_send(Add(black_box(i)));
+                            }
+                            let sum = t.send(Read).await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
             target.do_send(StopSelf);
-            records.push(crate::summarize_samples(
-                GroupId::Multicore,
-                "xcore_burst_10k",
-                "actix",
-                &mb_label,
-                MULTICORE_WORKERS,
-                BURST_MSGS + 1,
-                "msg/s",
-                &mut samples,
-                last,
-                Some(String::from("do_send bypasses mailbox cap")),
-            ));
+            drop(target);
+            wait_live_zero(&live, &notify).await;
         }
 
-        // 3. fanin_4to1_40k
+        // 3. fanin_4to1_40k (pre-spawned driver tasks on all 4 Arbiters)
         {
-            let target = spawn_on_arbiter(&arbiters[0], || CounterActor {
-                sum: 0,
-                cap: MULTICORE_MAILBOX_CAP,
-                live_counter: None,
+            let live = Arc::new(AtomicUsize::new(1));
+            let notify = Arc::new(Notify::new());
+            let target = spawn_on_arbiter(&arbiters[0], {
+                let l = Arc::clone(&live);
+                let n = Arc::clone(&notify);
+                move || CounterActor {
+                    sum: 0,
+                    cap: MULTICORE_MAILBOX_CAP,
+                    live_counter: Some((l, n)),
+                }
             })
             .await;
+            let mut driver_txs = Vec::with_capacity(MULTICORE_WORKERS);
+            for arb in &arbiters {
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
+                let tc = target.clone();
+                arb.spawn(async move {
+                    while let Some(done) = cmd_rx.recv().await {
+                        for _ in 0..FANIN_MSGS_PER_PRODUCER {
+                            tc.do_send(Add(1));
+                        }
+                        let _ = done.send(());
+                    }
+                });
+                driver_txs.push(cmd_tx);
+            }
             let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
             let mut cumulative = 0u64;
-            let cfg = MeasureConfig::HEAVY;
-            let run_round = |cum: &mut u64| {
-                *cum = cum.wrapping_add(per_round);
-                let expected = *cum;
-                let t = target.clone();
-                let arb_handles: Vec<ArbiterHandle> = arbiters.iter().map(|a| a.handle()).collect();
-                async move {
-                    let mut rxs = Vec::with_capacity(arb_handles.len());
-                    for ah in arb_handles {
-                        let (tx, rx) = oneshot::channel();
-                        let tc = t.clone();
-                        ah.spawn(async move {
-                            for _ in 0..FANIN_MSGS_PER_PRODUCER {
-                                tc.do_send(Add(1));
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "fanin_4to1_40k",
+                    "actix",
+                    mb_do_send,
+                    MULTICORE_WORKERS,
+                    per_round,
+                    "msg/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("do_send bypasses mailbox cap")),
+                    || {
+                        cumulative = cumulative.wrapping_add(per_round);
+                        let expected = cumulative;
+                        let dtxs = &driver_txs;
+                        let t = target.clone();
+                        async move {
+                            let mut rxs = Vec::with_capacity(dtxs.len());
+                            for dtx in dtxs {
+                                let (tx, rx) = oneshot::channel();
+                                dtx.send(tx).await.unwrap();
+                                rxs.push(rx);
                             }
-                            let _ = tx.send(());
-                        });
-                        rxs.push(rx);
-                    }
-                    for rx in rxs {
-                        rx.await.unwrap();
-                    }
-                    let sum = t.send(Read).await.unwrap();
-                    assert_eq!(sum, expected);
-                    sum
-                }
-            };
-            for _ in 0..cfg.warmup_rounds {
-                let _ = run_round(&mut cumulative).await;
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            let mut last = 0u64;
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                last = run_round(&mut cumulative).await;
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-            }
+                            for rx in rxs {
+                                rx.await.unwrap();
+                            }
+                            let sum = t.send(Read).await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            drop(driver_txs);
             target.do_send(StopSelf);
-            records.push(crate::summarize_samples(
-                GroupId::Multicore,
-                "fanin_4to1_40k",
-                "actix",
-                &mb_label,
-                MULTICORE_WORKERS,
-                per_round,
-                "msg/s",
-                &mut samples,
-                last,
-                Some(String::from("do_send bypasses mailbox cap")),
-            ));
+            drop(target);
+            wait_live_zero(&live, &notify).await;
         }
 
         // 4. ring_100_actors_10k_hops (1 token, interleaved i % 4)
         {
+            let live = Arc::new(AtomicUsize::new(RING_ACTORS));
+            let notify = Arc::new(Notify::new());
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
-                let addr = spawn_on_arbiter(&arbiters[i % MULTICORE_WORKERS], || RingActor {
+                let l = Arc::clone(&live);
+                let n = Arc::clone(&notify);
+                let addr = spawn_on_arbiter(&arbiters[i % MULTICORE_WORKERS], move || RingActor {
                     next: None,
                     cap: 64,
+                    live_counter: Some((l, n)),
                 })
                 .await;
                 nodes.push(addr);
@@ -586,55 +589,52 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .await
                     .unwrap();
             }
-            let cfg = MeasureConfig::HEAVY;
-            for _ in 0..cfg.warmup_rounds {
-                let (tx, rx) = oneshot::channel();
-                nodes[0].do_send(RingToken {
-                    remaining: RING_HOPS,
-                    done: Some(tx),
-                });
-                assert_eq!(rx.await.unwrap(), 1);
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                let (tx, rx) = oneshot::channel();
-                nodes[0].do_send(RingToken {
-                    remaining: RING_HOPS,
-                    done: Some(tx),
-                });
-                assert_eq!(rx.await.unwrap(), 1);
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-            }
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_10k_hops",
+                    "actix",
+                    mb_do_send,
+                    MULTICORE_WORKERS,
+                    RING_HOPS,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("1 token, interleaved i%4 (100% cross-shard)")),
+                    || {
+                        let first = nodes[0].clone();
+                        async move {
+                            let (tx, rx) = oneshot::channel();
+                            first.do_send(RingToken {
+                                remaining: RING_HOPS,
+                                done: Some(tx),
+                            });
+                            assert_eq!(rx.await.unwrap(), 1);
+                            RING_HOPS
+                        }
+                    },
+                )
+                .await,
+            );
             for n in &nodes {
                 n.do_send(StopSelf);
             }
-            records.push(crate::summarize_samples(
-                GroupId::Multicore,
-                "ring_100_actors_10k_hops",
-                "actix",
-                "cap(64) / do_send",
-                MULTICORE_WORKERS,
-                RING_HOPS,
-                "hops/s",
-                &mut samples,
-                RING_HOPS,
-                Some(String::from("1 token, interleaved i%4 (100% cross-shard)")),
-            ));
+            drop(nodes);
+            wait_live_zero(&live, &notify).await;
         }
 
         // 5. ring_100_actors_10k_hops_contiguous (1 token, contiguous 25/Arbiter)
         {
+            let live = Arc::new(AtomicUsize::new(RING_ACTORS));
+            let notify = Arc::new(Notify::new());
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
                 let arb_idx = (i * MULTICORE_WORKERS) / RING_ACTORS;
-                let addr = spawn_on_arbiter(&arbiters[arb_idx], || RingActor {
+                let l = Arc::clone(&live);
+                let n = Arc::clone(&notify);
+                let addr = spawn_on_arbiter(&arbiters[arb_idx], move || RingActor {
                     next: None,
                     cap: 64,
+                    live_counter: Some((l, n)),
                 })
                 .await;
                 nodes.push(addr);
@@ -645,55 +645,52 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .await
                     .unwrap();
             }
-            let cfg = MeasureConfig::HEAVY;
-            for _ in 0..cfg.warmup_rounds {
-                let (tx, rx) = oneshot::channel();
-                nodes[0].do_send(RingToken {
-                    remaining: RING_HOPS,
-                    done: Some(tx),
-                });
-                assert_eq!(rx.await.unwrap(), 1);
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                let (tx, rx) = oneshot::channel();
-                nodes[0].do_send(RingToken {
-                    remaining: RING_HOPS,
-                    done: Some(tx),
-                });
-                assert_eq!(rx.await.unwrap(), 1);
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-            }
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_10k_hops_contiguous",
+                    "actix",
+                    mb_do_send,
+                    MULTICORE_WORKERS,
+                    RING_HOPS,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("1 token, contiguous 25/shard (96% same-shard)")),
+                    || {
+                        let first = nodes[0].clone();
+                        async move {
+                            let (tx, rx) = oneshot::channel();
+                            first.do_send(RingToken {
+                                remaining: RING_HOPS,
+                                done: Some(tx),
+                            });
+                            assert_eq!(rx.await.unwrap(), 1);
+                            RING_HOPS
+                        }
+                    },
+                )
+                .await,
+            );
             for n in &nodes {
                 n.do_send(StopSelf);
             }
-            records.push(crate::summarize_samples(
-                GroupId::Multicore,
-                "ring_100_actors_10k_hops_contiguous",
-                "actix",
-                "cap(64) / do_send",
-                MULTICORE_WORKERS,
-                RING_HOPS,
-                "hops/s",
-                &mut samples,
-                RING_HOPS,
-                Some(String::from("1 token, contiguous 25/shard (96% same-shard)")),
-            ));
+            drop(nodes);
+            wait_live_zero(&live, &notify).await;
         }
 
         // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops, interleaved i % 4)
         {
             let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+            let live = Arc::new(AtomicUsize::new(RING_ACTORS));
+            let notify = Arc::new(Notify::new());
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
-                let addr = spawn_on_arbiter(&arbiters[i % MULTICORE_WORKERS], || RingActor {
+                let l = Arc::clone(&live);
+                let n = Arc::clone(&notify);
+                let addr = spawn_on_arbiter(&arbiters[i % MULTICORE_WORKERS], move || RingActor {
                     next: None,
                     cap: RING_MULTI_MAILBOX_CAP,
+                    live_counter: Some((l, n)),
                 })
                 .await;
                 nodes.push(addr);
@@ -704,56 +701,46 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .await
                     .unwrap();
             }
-            let cfg = MeasureConfig::HEAVY;
-            let run_one = || {
-                let nodes_ref = &nodes;
-                async move {
-                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
-                    for t in 0..RING_MULTI_TOKENS {
-                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
-                        let (tx, rx) = oneshot::channel();
-                        nodes_ref[start].do_send(RingToken {
-                            remaining: RING_MULTI_HOPS_PER_TOKEN,
-                            done: Some(tx),
-                        });
-                        rxs.push(rx);
-                    }
-                    let mut completed = 0u64;
-                    for rx in rxs {
-                        completed += rx.await.unwrap();
-                    }
-                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
-                    total_hops
-                }
-            };
-            for _ in 0..cfg.warmup_rounds {
-                let _ = run_one().await;
-            }
-            let mut samples = Vec::new();
-            let total_start = Instant::now();
-            while samples.len() < cfg.max_rounds
-                && (samples.len() < cfg.min_rounds
-                    || total_start.elapsed() < cfg.min_total_duration)
-            {
-                let t0 = Instant::now();
-                let _ = run_one().await;
-                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-            }
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_64_tokens",
+                    "actix",
+                    mb_do_send,
+                    MULTICORE_WORKERS,
+                    total_hops,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("64 concurrent tokens x 1k hops, interleaved i%4")),
+                    || {
+                        let nodes_ref = &nodes;
+                        async move {
+                            let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                            for t in 0..RING_MULTI_TOKENS {
+                                let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                                let (tx, rx) = oneshot::channel();
+                                nodes_ref[start].do_send(RingToken {
+                                    remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                    done: Some(tx),
+                                });
+                                rxs.push(rx);
+                            }
+                            let mut completed = 0u64;
+                            for rx in rxs {
+                                completed += rx.await.unwrap();
+                            }
+                            assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                            total_hops
+                        }
+                    },
+                )
+                .await,
+            );
             for n in &nodes {
                 n.do_send(StopSelf);
             }
-            records.push(crate::summarize_samples(
-                GroupId::Multicore,
-                "ring_100_actors_64_tokens",
-                "actix",
-                &format!("cap({RING_MULTI_MAILBOX_CAP}) / do_send"),
-                MULTICORE_WORKERS,
-                total_hops,
-                "hops/s",
-                &mut samples,
-                total_hops,
-                Some(String::from("64 concurrent tokens x 1k hops, interleaved i%4")),
-            ));
+            drop(nodes);
+            wait_live_zero(&live, &notify).await;
         }
 
         for arb in arbiters {
@@ -785,7 +772,8 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
         let arbiters: Vec<Arbiter> = (0..MULTICORE_WORKERS).map(|_| Arbiter::new()).collect();
         let mut addrs = Vec::with_capacity(ENTITY_COUNT);
         for id in 0..ENTITY_COUNT {
-            let a = spawn_on_arbiter(&arbiters[id % MULTICORE_WORKERS], || AccountActor {
+            let shard = HashPartitioner.shard_for(&id, MULTICORE_WORKERS).as_usize();
+            let a = spawn_on_arbiter(&arbiters[shard], || AccountActor {
                 balance: 0,
                 cap: MULTICORE_MAILBOX_CAP,
             })
@@ -794,67 +782,73 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
         }
         let addrs = Arc::new(addrs);
         let schedules = Arc::new(schedules);
-        let arb_handles: Vec<ArbiterHandle> = arbiters.iter().map(|a| a.handle()).collect();
 
-        let cfg = MeasureConfig::HEAVY;
-        let run_one = || {
-            let addrs_c = Arc::clone(&addrs);
-            let sched_c = Arc::clone(&schedules);
-            let handles = arb_handles.clone();
-            async move {
-                let mut rxs = Vec::with_capacity(handles.len());
-                for (w_idx, ah) in handles.into_iter().enumerate() {
-                    let (tx, rx) = oneshot::channel();
-                    let ents = Arc::clone(&addrs_c);
-                    let sc = Arc::clone(&sched_c);
-                    ah.spawn(async move {
-                        let mut acc = 0u64;
-                        for &op in &sc[w_idx] {
-                            match op {
-                                EntityOp::Deposit { entity_id, amount } => {
-                                    ents[entity_id].do_send(Deposit(amount));
-                                }
-                                EntityOp::Balance { entity_id } => {
-                                    acc = acc.wrapping_add(ents[entity_id].send(Balance).await.unwrap());
-                                }
+        // Pre-spawn 4 persistent driver tasks on the 4 Arbiters (matching glommio/actors-tokio).
+        let mut driver_txs = Vec::with_capacity(MULTICORE_WORKERS);
+        for (w_idx, arb) in arbiters.iter().enumerate() {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<u64>>(1);
+            let ents = Arc::clone(&addrs);
+            let sc = Arc::clone(&schedules);
+            arb.spawn(async move {
+                while let Some(done) = cmd_rx.recv().await {
+                    let mut acc = 0u64;
+                    for &op in &sc[w_idx] {
+                        match op {
+                            EntityOp::Deposit { entity_id, amount } => {
+                                ents[entity_id].do_send(Deposit(amount));
+                            }
+                            EntityOp::Balance { entity_id } => {
+                                acc = acc.wrapping_add(ents[entity_id].send(Balance).await.unwrap());
                             }
                         }
-                        let _ = tx.send(acc);
-                    });
-                    rxs.push(rx);
+                    }
+                    let _ = done.send(acc);
                 }
-                let mut total = 0u64;
-                for rx in rxs {
-                    total = total.wrapping_add(rx.await.unwrap());
-                }
-                total
-            }
-        };
-
-        let mut total_rounds = 0u64;
-        for _ in 0..cfg.warmup_rounds {
-            total_rounds += 1;
-            let _ = run_one().await;
-        }
-        let mut samples = Vec::new();
-        let mut last = 0u64;
-        let total_start = Instant::now();
-        while samples.len() < cfg.max_rounds
-            && (samples.len() < cfg.min_rounds || total_start.elapsed() < cfg.min_total_duration)
-        {
-            total_rounds += 1;
-            let t0 = Instant::now();
-            last = run_one().await;
-            samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
+            });
+            driver_txs.push(cmd_tx);
         }
 
+        let rounds_executed = AtomicU64::new(0);
+        let rec = measure_async(
+            GroupId::Entities,
+            bench_name,
+            "actix",
+            "unbounded (do_send)",
+            MULTICORE_WORKERS,
+            total_ops,
+            "ops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("static Arc<Vec<Addr>> + HashPartitioner + do_send")),
+            || {
+                rounds_executed.fetch_add(1, Ordering::Relaxed);
+                let dtxs = &driver_txs;
+                async move {
+                    let mut rxs = Vec::with_capacity(dtxs.len());
+                    for dtx in dtxs {
+                        let (tx, rx) = oneshot::channel();
+                        dtx.send(tx).await.unwrap();
+                        rxs.push(rx);
+                    }
+                    let mut total = 0u64;
+                    for rx in rxs {
+                        total = total.wrapping_add(rx.await.unwrap());
+                    }
+                    total
+                }
+            },
+        )
+        .await;
+
+        drop(driver_txs);
         let mut actual_total = 0u64;
         for a in addrs.iter() {
             actual_total = actual_total.wrapping_add(a.send(Balance).await.unwrap());
         }
         assert_eq!(
             actual_total,
-            total_rounds.wrapping_mul(expected_deposits),
+            rounds_executed
+                .load(Ordering::Relaxed)
+                .wrapping_mul(expected_deposits),
             "actix {bench_name} lost deposits"
         );
 
@@ -862,18 +856,7 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
             arb.stop();
             let _ = arb.join();
         }
-        crate::summarize_samples(
-            GroupId::Entities,
-            bench_name,
-            "actix",
-            &format!("cap({MULTICORE_MAILBOX_CAP}) / do_send"),
-            MULTICORE_WORKERS,
-            total_ops,
-            "ops/s",
-            &mut samples,
-            last,
-            Some(String::from("static Arc<Vec<Addr>> + do_send")),
-        )
+        rec
     })
 }
 
@@ -894,7 +877,8 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         let arbiters: Vec<Arbiter> = (0..MULTICORE_WORKERS).map(|_| Arbiter::new()).collect();
         let mut addrs = Vec::with_capacity(ENTITY_COUNT);
         for id in 0..ENTITY_COUNT {
-            let a = spawn_on_arbiter(&arbiters[id % MULTICORE_WORKERS], || AccountActor {
+            let shard = HashPartitioner.shard_for(&id, MULTICORE_WORKERS).as_usize();
+            let a = spawn_on_arbiter(&arbiters[shard], || AccountActor {
                 balance: 1,
                 cap: MULTICORE_MAILBOX_CAP,
             })
@@ -993,10 +977,18 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
             let _ = arb.join();
         }
 
+        let final_checksum = checksum.load(Ordering::Relaxed);
+        if !mixed_interference {
+            assert_eq!(
+                final_checksum, total_measured,
+                "actix {bench_name} checksum mismatch"
+            );
+        }
+
         let note = if mixed_interference {
-            Some(String::from("4 Arbiters, fast-entity p50..p99.9 under 1% heavy"))
+            Some(String::from("4 Arbiters (HashPartitioner), fast-entity p50..p99.9 under 1% heavy"))
         } else {
-            Some(String::from("4 Arbiters, 64 concurrent asks across 1k entities"))
+            Some(String::from("4 Arbiters (HashPartitioner), 64 concurrent asks across 1k entities"))
         };
 
         summarize_histogram(
@@ -1008,13 +1000,8 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
             total_measured,
             wall_elapsed,
             &merged,
-            checksum.load(Ordering::Relaxed),
+            final_checksum,
             note,
         )
     })
-}
-
-#[allow(dead_code)]
-fn _keep_measure_sync_import() {
-    let _ = measure_sync::<fn() -> u64>;
 }

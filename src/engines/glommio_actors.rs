@@ -26,13 +26,37 @@ use crate::{
     RING_MULTI_TOKENS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
     TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS, TAIL_WARMUP_ASKS, WAL_ENTITIES_32, WAL_ENTITIES_64,
     WAL_RECOVERY_FRAMES, burst_expected_sum, cpu_work_unit, generate_entity_schedule,
-    measure_sync, summarize_histogram,
+    hw::detect_filesystem_type, measure_async, summarize_histogram,
 };
 
 fn new_ex() -> glommio::LocalExecutor {
     LocalExecutorBuilder::new(Placement::Unbound)
         .make()
         .expect("create glommio executor")
+}
+
+async fn stop_and_wait<M: Send + 'static>(addr: &ActorRef<M>) {
+    let (tx, rx) = ReplyTo::<()>::channel();
+    let _ = addr.watch_with(Box::new(move |_down| {
+        let _ = tx.send(());
+    }));
+    let _ = addr.stop();
+    let _ = rx.await;
+}
+
+async fn stop_all_and_wait<M: Send + 'static>(addrs: &[ActorRef<M>]) {
+    let mut rxs = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        let (tx, rx) = ReplyTo::<()>::channel();
+        let _ = addr.watch_with(Box::new(move |_down| {
+            let _ = tx.send(());
+        }));
+        let _ = addr.stop();
+        rxs.push(rx);
+    }
+    for rx in rxs {
+        let _ = rx.await;
+    }
 }
 
 // ============================================================================
@@ -248,158 +272,166 @@ fn bench_local() -> Vec<BenchRecord> {
     // 1a. local_tell_burst_10k (LocalRef)
     {
         let ex = new_ex();
-        let (sys, addr) = ex.run(async {
+        records.push(ex.run(async {
             let sys = LocalActorSystem::new();
-            let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(LOCAL_MAILBOX_CAP).with_batch_size(64));
+            let cfg = ActorConfig::default().with_mailbox(MailboxConfig::bounded(LOCAL_MAILBOX_CAP));
             let addr = sys.spawn_local_with(cfg, None, || LocalCounter { sum: 0 });
-            (sys, addr)
-        });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_tell_burst_10k",
-            "glommio-actors (local)",
-            &mb_label,
-            1,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("!Send LocalRef")),
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                ex.run(async {
-                    for i in 0..BURST_MSGS {
-                        addr.tell(LocalCounterMsg::Add(black_box(i))).await.unwrap();
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            let rec = measure_async(
+                GroupId::Local,
+                "local_tell_burst_10k",
+                "glommio-actors (local)",
+                &mb_label,
+                1,
+                BURST_MSGS + 1,
+                "msg/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("!Send LocalRef")),
+                || {
+                    cumulative = cumulative.wrapping_add(expected_step);
+                    let expected = cumulative;
+                    let addr_c = addr.clone();
+                    async move {
+                        for i in 0..BURST_MSGS {
+                            addr_c.tell(LocalCounterMsg::Add(black_box(i))).await.unwrap();
+                        }
+                        let sum = addr_c.ask(LocalCounterMsg::Read).await.unwrap();
+                        assert_eq!(sum, expected);
+                        sum
                     }
-                    let sum = addr.ask(LocalCounterMsg::Read).await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        ex.run(sys.shutdown());
+                },
+            )
+            .await;
+            sys.shutdown().await;
+            rec
+        }));
     }
 
     // 1b. local_tell_burst_10k (Shared ActorRef)
     {
         let ex = new_ex();
-        let (sys, addr) = ex.run(async {
+        records.push(ex.run(async {
             let sys = LocalActorSystem::new();
-            let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(LOCAL_MAILBOX_CAP).with_batch_size(64));
+            let cfg = ActorConfig::default().with_mailbox(MailboxConfig::bounded(LOCAL_MAILBOX_CAP));
             let addr = sys.spawn_with(cfg, None, || SharedCounter { sum: 0 });
-            (sys, addr)
-        });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_tell_burst_10k",
-            "glommio-actors (shared)",
-            &mb_label,
-            1,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Send ActorRef same-shard")),
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                ex.run(async {
-                    for i in 0..BURST_MSGS {
-                        addr.tell(SharedCounterMsg::Add(black_box(i))).await.unwrap();
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            let rec = measure_async(
+                GroupId::Local,
+                "local_tell_burst_10k",
+                "glommio-actors (shared)",
+                &mb_label,
+                1,
+                BURST_MSGS + 1,
+                "msg/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("Send ActorRef same-shard")),
+                || {
+                    cumulative = cumulative.wrapping_add(expected_step);
+                    let expected = cumulative;
+                    let addr_c = addr.clone();
+                    async move {
+                        for i in 0..BURST_MSGS {
+                            addr_c.tell(SharedCounterMsg::Add(black_box(i))).await.unwrap();
+                        }
+                        let sum = addr_c.ask(SharedCounterMsg::Read).await.unwrap();
+                        assert_eq!(sum, expected);
+                        sum
                     }
-                    let sum = addr.ask(SharedCounterMsg::Read).await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        ex.run(sys.shutdown());
+                },
+            )
+            .await;
+            sys.shutdown().await;
+            rec
+        }));
     }
 
     // 2a. local_ask_ping_pong (LocalRef, 1000 sequential asks per round)
     {
         const ASKS: u64 = 1_000;
         let ex = new_ex();
-        let (sys, addr) = ex.run(async {
+        records.push(ex.run(async {
             let sys = LocalActorSystem::new();
             let addr = sys.spawn_local(|| LocalCounter { sum: 1 });
-            (sys, addr)
-        });
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_ask_ping_pong",
-            "glommio-actors (local)",
-            &mb_label,
-            1,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("!Send LocalRef")),
-            || {
-                ex.run(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        acc += addr.ask(LocalCounterMsg::Read).await.unwrap();
+            let rec = measure_async(
+                GroupId::Local,
+                "local_ask_ping_pong",
+                "glommio-actors (local)",
+                &mb_label,
+                1,
+                ASKS,
+                "asks/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("!Send LocalRef")),
+                || {
+                    let addr_c = addr.clone();
+                    async move {
+                        let mut acc = 0u64;
+                        for _ in 0..ASKS {
+                            acc += addr_c.ask(LocalCounterMsg::Read).await.unwrap();
+                        }
+                        assert_eq!(acc, ASKS);
+                        acc
                     }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        ex.run(sys.shutdown());
+                },
+            )
+            .await;
+            sys.shutdown().await;
+            rec
+        }));
     }
 
     // 2b. local_ask_ping_pong (Shared ActorRef)
     {
         const ASKS: u64 = 1_000;
         let ex = new_ex();
-        let (sys, addr) = ex.run(async {
+        records.push(ex.run(async {
             let sys = LocalActorSystem::new();
             let addr = sys.spawn(|| SharedCounter { sum: 1 });
-            (sys, addr)
-        });
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_ask_ping_pong",
-            "glommio-actors (shared)",
-            &mb_label,
-            1,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Send ActorRef same-shard")),
-            || {
-                ex.run(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        acc += addr.ask(SharedCounterMsg::Read).await.unwrap();
+            let rec = measure_async(
+                GroupId::Local,
+                "local_ask_ping_pong",
+                "glommio-actors (shared)",
+                &mb_label,
+                1,
+                ASKS,
+                "asks/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("Send ActorRef same-shard")),
+                || {
+                    let addr_c = addr.clone();
+                    async move {
+                        let mut acc = 0u64;
+                        for _ in 0..ASKS {
+                            acc += addr_c.ask(SharedCounterMsg::Read).await.unwrap();
+                        }
+                        assert_eq!(acc, ASKS);
+                        acc
                     }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        ex.run(sys.shutdown());
+                },
+            )
+            .await;
+            sys.shutdown().await;
+            rec
+        }));
     }
 
     // 3. local_spawn_teardown_1k (LocalRef)
     {
         let ex = new_ex();
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_spawn_teardown_1k",
-            "glommio-actors (local)",
-            &mb_label,
-            1,
-            SPAWN_TEARDOWN_ACTORS as u64,
-            "actors/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("LocalActorSystem::shutdown gate wait")),
-            || {
-                ex.run(async {
+        records.push(ex.run(async {
+            measure_async(
+                GroupId::Local,
+                "local_spawn_teardown_1k",
+                "glommio-actors (local)",
+                &mb_label,
+                1,
+                SPAWN_TEARDOWN_ACTORS as u64,
+                "actors/s",
+                MeasureConfig::HEAVY,
+                Some(String::from("LocalActorSystem::shutdown gate wait")),
+                || async {
                     let sys = LocalActorSystem::new();
                     let mut last = None;
                     for _ in 0..SPAWN_TEARDOWN_ACTORS {
@@ -409,9 +441,10 @@ fn bench_local() -> Vec<BenchRecord> {
                     assert_eq!(v, 1);
                     sys.shutdown().await;
                     SPAWN_TEARDOWN_ACTORS as u64
-                })
-            },
-        ));
+                },
+            )
+            .await
+        }));
     }
 
     records
@@ -422,7 +455,6 @@ fn bench_local() -> Vec<BenchRecord> {
 // ============================================================================
 
 fn bench_multicore() -> Vec<BenchRecord> {
-    let mut records = Vec::new();
     let mb_label = format!("bounded({MULTICORE_MAILBOX_CAP})");
     let driver = new_ex();
     let sharded = ShardedSystem::builder(PoolPlacement::Unbound(MULTICORE_WORKERS))
@@ -430,86 +462,90 @@ fn bench_multicore() -> Vec<BenchRecord> {
         .start()
         .expect("start 4-shard glommio system");
 
-    // 1. xcore_ask_rtt (500 sequential asks from driver executor to Shard 1)
-    {
-        const ASKS: u64 = 500;
-        let target = driver.run(async {
+    driver.run(async {
+        let mut records = Vec::new();
+
+        // 1. xcore_ask_rtt (500 sequential asks from driver executor to Shard 1)
+        {
+            const ASKS: u64 = 500;
             let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(MULTICORE_MAILBOX_CAP).with_batch_size(64));
-            sharded
+                .with_mailbox(MailboxConfig::bounded(MULTICORE_MAILBOX_CAP));
+            let target = sharded
                 .spawn_on_shard(ShardId(1), cfg, || SharedCounter { sum: 1 })
                 .await
-                .unwrap()
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "xcore_ask_rtt",
-            "glommio-actors",
-            &mb_label,
-            MULTICORE_WORKERS,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Unbound(4), driver -> shard 1")),
-            || {
-                driver.run(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        acc += target.ask(SharedCounterMsg::Read).await.unwrap();
-                    }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        let _ = target.stop();
-    }
+                .unwrap();
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_ask_rtt",
+                    "glommio-actors",
+                    &mb_label,
+                    MULTICORE_WORKERS,
+                    ASKS,
+                    "asks/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("Unbound(4), driver -> shard 1")),
+                    || {
+                        let t = target.clone();
+                        async move {
+                            let mut acc = 0u64;
+                            for _ in 0..ASKS {
+                                acc += t.ask(SharedCounterMsg::Read).await.unwrap();
+                            }
+                            assert_eq!(acc, ASKS);
+                            acc
+                        }
+                    },
+                )
+                .await,
+            );
+            stop_and_wait(&target).await;
+        }
 
-    // 2. xcore_burst_10k
-    {
-        let target = driver.run(async {
+        // 2. xcore_burst_10k
+        {
             let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(MULTICORE_MAILBOX_CAP).with_batch_size(64));
-            sharded
+                .with_mailbox(MailboxConfig::bounded(MULTICORE_MAILBOX_CAP));
+            let target = sharded
                 .spawn_on_shard(ShardId(1), cfg, || SharedCounter { sum: 0 })
                 .await
-                .unwrap()
-        });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "xcore_burst_10k",
-            "glommio-actors",
-            &mb_label,
-            MULTICORE_WORKERS,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            None,
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                driver.run(async {
-                    for i in 0..BURST_MSGS {
-                        target
-                            .tell(SharedCounterMsg::Add(black_box(i)))
-                            .await
-                            .unwrap();
-                    }
-                    let sum = target.ask(SharedCounterMsg::Read).await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        let _ = target.stop();
-    }
+                .unwrap();
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_burst_10k",
+                    "glommio-actors",
+                    &mb_label,
+                    MULTICORE_WORKERS,
+                    BURST_MSGS + 1,
+                    "msg/s",
+                    MeasureConfig::STANDARD,
+                    None,
+                    || {
+                        cumulative = cumulative.wrapping_add(expected_step);
+                        let expected = cumulative;
+                        let t = target.clone();
+                        async move {
+                            for i in 0..BURST_MSGS {
+                                t.tell(SharedCounterMsg::Add(black_box(i))).await.unwrap();
+                            }
+                            let sum = t.ask(SharedCounterMsg::Read).await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            stop_and_wait(&target).await;
+        }
 
-    // 3. fanin_4to1_40k
-    {
-        let (target, producers) = driver.run(async {
+        // 3. fanin_4to1_40k
+        {
             let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(MULTICORE_MAILBOX_CAP).with_batch_size(64));
+                .with_mailbox(MailboxConfig::bounded(MULTICORE_MAILBOX_CAP));
             let target = sharded
                 .spawn_on_shard(ShardId(0), cfg, || SharedCounter { sum: 0 })
                 .await
@@ -525,54 +561,54 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .unwrap();
                 producers.push(p);
             }
-            (target, producers)
-        });
-        let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "fanin_4to1_40k",
-            "glommio-actors",
-            &mb_label,
-            MULTICORE_WORKERS,
-            per_round,
-            "msg/s",
-            MeasureConfig::HEAVY,
-            None,
-            || {
-                cumulative = cumulative.wrapping_add(per_round);
-                driver.run(async {
-                    let mut waits = Vec::with_capacity(producers.len());
-                    for p in &producers {
-                        let (tx, rx) = ReplyTo::channel();
-                        p.tell(FanInStart {
-                            count: FANIN_MSGS_PER_PRODUCER,
-                            done: tx,
-                        })
-                        .await
-                        .unwrap();
-                        waits.push(rx);
-                    }
-                    for rx in waits {
-                        rx.await.unwrap();
-                    }
-                    let sum = target.ask(SharedCounterMsg::Read).await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        for p in producers {
-            let _ = p.stop();
+            let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
+            let mut cumulative = 0u64;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "fanin_4to1_40k",
+                    "glommio-actors",
+                    &mb_label,
+                    MULTICORE_WORKERS,
+                    per_round,
+                    "msg/s",
+                    MeasureConfig::HEAVY,
+                    None,
+                    || {
+                        cumulative = cumulative.wrapping_add(per_round);
+                        let expected = cumulative;
+                        let prods = producers.clone();
+                        let t = target.clone();
+                        async move {
+                            let mut waits = Vec::with_capacity(prods.len());
+                            for p in &prods {
+                                let (tx, rx) = ReplyTo::channel();
+                                p.tell(FanInStart {
+                                    count: FANIN_MSGS_PER_PRODUCER,
+                                    done: tx,
+                                })
+                                .await
+                                .unwrap();
+                                waits.push(rx);
+                            }
+                            for rx in waits {
+                                rx.await.unwrap();
+                            }
+                            let sum = t.ask(SharedCounterMsg::Read).await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            stop_all_and_wait(&producers).await;
+            stop_and_wait(&target).await;
         }
-        let _ = target.stop();
-    }
 
-    // 4. ring_100_actors_10k_hops (1 token, interleaved i % 4)
-    {
-        let nodes = driver.run(async {
-            let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(64).with_batch_size(16));
+        // 4. ring_100_actors_10k_hops (1 token, interleaved i % 4)
+        {
+            let cfg = ActorConfig::default().with_mailbox(MailboxConfig::bounded(64));
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
                 let shard = ShardId((i % MULTICORE_WORKERS) as u16);
@@ -586,43 +622,41 @@ fn bench_multicore() -> Vec<BenchRecord> {
                 let next = nodes[(i + 1) % RING_ACTORS].clone();
                 nodes[i].tell(RingMsg::SetNext(next)).await.unwrap();
             }
-            nodes
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_10k_hops",
-            "glommio-actors",
-            "bounded(64)",
-            MULTICORE_WORKERS,
-            RING_HOPS,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("1 token, interleaved i%4 (100% cross-shard)")),
-            || {
-                driver.run(async {
-                    let (tx, rx) = ReplyTo::channel();
-                    nodes[0]
-                        .tell(RingMsg::Token {
-                            remaining: RING_HOPS,
-                            done: tx,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(rx.await.unwrap(), 1);
-                    RING_HOPS
-                })
-            },
-        ));
-        for n in nodes {
-            let _ = n.stop();
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_10k_hops",
+                    "glommio-actors",
+                    "bounded(64)",
+                    MULTICORE_WORKERS,
+                    RING_HOPS,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("1 token, interleaved i%4 (100% cross-shard)")),
+                    || {
+                        let first = nodes[0].clone();
+                        async move {
+                            let (tx, rx) = ReplyTo::channel();
+                            first
+                                .tell(RingMsg::Token {
+                                    remaining: RING_HOPS,
+                                    done: tx,
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(rx.await.unwrap(), 1);
+                            RING_HOPS
+                        }
+                    },
+                )
+                .await,
+            );
+            stop_all_and_wait(&nodes).await;
         }
-    }
 
-    // 5. ring_100_actors_10k_hops_contiguous (1 token, contiguous 25/shard, 96% same-shard)
-    {
-        let nodes = driver.run(async {
-            let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(64).with_batch_size(16));
+        // 5. ring_100_actors_10k_hops_contiguous (1 token, contiguous 25/shard, 96% same-shard)
+        {
+            let cfg = ActorConfig::default().with_mailbox(MailboxConfig::bounded(64));
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
                 let shard = ShardId(((i * MULTICORE_WORKERS) / RING_ACTORS) as u16);
@@ -636,44 +670,43 @@ fn bench_multicore() -> Vec<BenchRecord> {
                 let next = nodes[(i + 1) % RING_ACTORS].clone();
                 nodes[i].tell(RingMsg::SetNext(next)).await.unwrap();
             }
-            nodes
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_10k_hops_contiguous",
-            "glommio-actors",
-            "bounded(64)",
-            MULTICORE_WORKERS,
-            RING_HOPS,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("1 token, contiguous 25/shard (96% same-shard)")),
-            || {
-                driver.run(async {
-                    let (tx, rx) = ReplyTo::channel();
-                    nodes[0]
-                        .tell(RingMsg::Token {
-                            remaining: RING_HOPS,
-                            done: tx,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(rx.await.unwrap(), 1);
-                    RING_HOPS
-                })
-            },
-        ));
-        for n in nodes {
-            let _ = n.stop();
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_10k_hops_contiguous",
+                    "glommio-actors",
+                    "bounded(64)",
+                    MULTICORE_WORKERS,
+                    RING_HOPS,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("1 token, contiguous 25/shard (96% same-shard)")),
+                    || {
+                        let first = nodes[0].clone();
+                        async move {
+                            let (tx, rx) = ReplyTo::channel();
+                            first
+                                .tell(RingMsg::Token {
+                                    remaining: RING_HOPS,
+                                    done: tx,
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(rx.await.unwrap(), 1);
+                            RING_HOPS
+                        }
+                    },
+                )
+                .await,
+            );
+            stop_all_and_wait(&nodes).await;
         }
-    }
 
-    // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops, interleaved i % 4)
-    {
-        let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
-        let nodes = driver.run(async {
-            let cfg = ActorConfig::default()
-                .with_mailbox(MailboxConfig::bounded(RING_MULTI_MAILBOX_CAP).with_batch_size(32));
+        // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops, interleaved i % 4)
+        {
+            let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+            let cfg =
+                ActorConfig::default().with_mailbox(MailboxConfig::bounded(RING_MULTI_MAILBOX_CAP));
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
                 let shard = ShardId((i % MULTICORE_WORKERS) as u16);
@@ -687,49 +720,50 @@ fn bench_multicore() -> Vec<BenchRecord> {
                 let next = nodes[(i + 1) % RING_ACTORS].clone();
                 nodes[i].tell(RingMsg::SetNext(next)).await.unwrap();
             }
-            nodes
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_64_tokens",
-            "glommio-actors",
-            &format!("bounded({RING_MULTI_MAILBOX_CAP})"),
-            MULTICORE_WORKERS,
-            total_hops,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("64 concurrent tokens x 1k hops, interleaved i%4")),
-            || {
-                driver.run(async {
-                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
-                    for t in 0..RING_MULTI_TOKENS {
-                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
-                        let (tx, rx) = ReplyTo::channel();
-                        nodes[start]
-                            .tell(RingMsg::Token {
-                                remaining: RING_MULTI_HOPS_PER_TOKEN,
-                                done: tx,
-                            })
-                            .await
-                            .unwrap();
-                        rxs.push(rx);
-                    }
-                    let mut completed = 0u64;
-                    for rx in rxs {
-                        completed += rx.await.unwrap();
-                    }
-                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
-                    total_hops
-                })
-            },
-        ));
-        for n in nodes {
-            let _ = n.stop();
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_64_tokens",
+                    "glommio-actors",
+                    &format!("bounded({RING_MULTI_MAILBOX_CAP})"),
+                    MULTICORE_WORKERS,
+                    total_hops,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("64 concurrent tokens x 1k hops, interleaved i%4")),
+                    || {
+                        let nodes_ref = &nodes;
+                        async move {
+                            let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                            for t in 0..RING_MULTI_TOKENS {
+                                let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                                let (tx, rx) = ReplyTo::channel();
+                                nodes_ref[start]
+                                    .tell(RingMsg::Token {
+                                        remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                        done: tx,
+                                    })
+                                    .await
+                                    .unwrap();
+                                rxs.push(rx);
+                            }
+                            let mut completed = 0u64;
+                            for rx in rxs {
+                                completed += rx.await.unwrap();
+                            }
+                            assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                            total_hops
+                        }
+                    },
+                )
+                .await,
+            );
+            stop_all_and_wait(&nodes).await;
         }
-    }
 
-    driver.run(sharded.shutdown());
-    records
+        sharded.shutdown().await;
+        records
+    })
 }
 
 // ============================================================================
@@ -797,9 +831,9 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
         .start()
         .expect("start 4-shard glommio system");
 
-    let (region, workers) = driver.run(async {
+    driver.run(async {
         let cfg = EntityConfig {
-            mailbox: MailboxConfig::bounded(MULTICORE_MAILBOX_CAP).with_batch_size(64),
+            mailbox: MailboxConfig::bounded(MULTICORE_MAILBOX_CAP),
             ..EntityConfig::default()
         };
         let region = sharded
@@ -824,57 +858,56 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
                 .unwrap();
             workers.push(w);
         }
-        (region, workers)
-    });
 
-    let rounds_executed = AtomicU64::new(0);
-    let rec = measure_sync(
-        GroupId::Entities,
-        bench_name,
-        "glommio-actors",
-        &mb_label,
-        MULTICORE_WORKERS,
-        total_ops,
-        "ops/s",
-        MeasureConfig::HEAVY,
-        Some(String::from("built-in ShardRegion (DirectShardTransport)")),
-        || {
-            rounds_executed.fetch_add(1, Ordering::Relaxed);
-            driver.run(async {
-                let mut waits = Vec::with_capacity(workers.len());
-                for w in &workers {
-                    let (tx, rx) = ReplyTo::channel();
-                    w.tell(tx).await.unwrap();
-                    waits.push(rx);
+        let rounds_executed = AtomicU64::new(0);
+        let rec = measure_async(
+            GroupId::Entities,
+            bench_name,
+            "glommio-actors",
+            &mb_label,
+            MULTICORE_WORKERS,
+            total_ops,
+            "ops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("built-in ShardRegion (DirectShardTransport)")),
+            || {
+                rounds_executed.fetch_add(1, Ordering::Relaxed);
+                let workers_ref = &workers;
+                async move {
+                    let mut waits = Vec::with_capacity(workers_ref.len());
+                    for w in workers_ref {
+                        let (tx, rx) = ReplyTo::channel();
+                        w.tell(tx).await.unwrap();
+                        waits.push(rx);
+                    }
+                    let mut acc = 0u64;
+                    for rx in waits {
+                        acc = acc.wrapping_add(rx.await.unwrap());
+                    }
+                    acc
                 }
-                let mut acc = 0u64;
-                for rx in waits {
-                    acc = acc.wrapping_add(rx.await.unwrap());
-                }
-                acc
-            })
-        },
-    );
+            },
+        )
+        .await;
 
-    // Exact lossless verification across all 1,000 entities.
-    let expected_total = rounds_executed.load(Ordering::Relaxed).wrapping_mul(expected_deposits);
-    let actual_total: u64 = driver.run(async {
-        let mut sum = 0u64;
+        // Exact lossless verification across all 1,000 entities.
+        let expected_total = rounds_executed
+            .load(Ordering::Relaxed)
+            .wrapping_mul(expected_deposits);
+        let mut actual_total = 0u64;
         for id in 0..ENTITY_COUNT {
-            sum = sum.wrapping_add(region.ask(id, AccountMsg::Balance).await.unwrap());
+            actual_total = actual_total.wrapping_add(region.ask(id, AccountMsg::Balance).await.unwrap());
         }
-        sum
-    });
-    assert_eq!(
-        actual_total, expected_total,
-        "glommio-actors {bench_name} lost deposits"
-    );
+        assert_eq!(
+            actual_total, expected_total,
+            "glommio-actors {bench_name} lost deposits"
+        );
 
-    driver.run(async {
+        stop_all_and_wait(&workers).await;
         region.shutdown().await;
         sharded.shutdown().await;
-    });
-    rec
+        rec
+    })
 }
 
 // ============================================================================
@@ -889,45 +922,49 @@ fn bench_backpressure() -> Vec<BenchRecord> {
         .start()
         .expect("start 4-shard glommio system");
 
-    let target = driver.run(async {
-        let cfg = ActorConfig::default()
-            .with_mailbox(MailboxConfig::bounded(BACKPRESSURE_MAILBOX_CAP).with_batch_size(32));
-        sharded
-            .spawn_on_shard(ShardId(1), cfg, || SlowConsumer { acc: 0 })
-            .await
-            .unwrap()
-    });
-
     let mut expected_step = 0u64;
     for i in 0..BACKPRESSURE_MSGS {
         expected_step ^= cpu_work_unit(i, BACKPRESSURE_WORK_ITERS);
     }
-    let mut cumulative = 0u64;
 
-    let rec = measure_sync(
-        GroupId::Backpressure,
-        "backpressure_cap64_slow_consumer_20k",
-        "glommio-actors",
-        &mb_label,
-        MULTICORE_WORKERS,
-        BACKPRESSURE_MSGS,
-        "msg/s",
-        MeasureConfig::HEAVY,
-        Some(String::from("async bounded tell().await")),
-        || {
-            cumulative ^= expected_step;
-            driver.run(async {
-                for i in 0..BACKPRESSURE_MSGS {
-                    target.tell(WorkMsg::Item(black_box(i))).await.unwrap();
+    let rec = driver.run(async {
+        let cfg =
+            ActorConfig::default().with_mailbox(MailboxConfig::bounded(BACKPRESSURE_MAILBOX_CAP));
+        let target = sharded
+            .spawn_on_shard(ShardId(1), cfg, || SlowConsumer { acc: 0 })
+            .await
+            .unwrap();
+        let mut cumulative = 0u64;
+        let rec = measure_async(
+            GroupId::Backpressure,
+            "backpressure_cap64_slow_consumer_20k",
+            "glommio-actors",
+            &mb_label,
+            MULTICORE_WORKERS,
+            BACKPRESSURE_MSGS,
+            "msg/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("async bounded tell().await")),
+            || {
+                cumulative ^= expected_step;
+                let expected = cumulative;
+                let t = target.clone();
+                async move {
+                    for i in 0..BACKPRESSURE_MSGS {
+                        t.tell(WorkMsg::Item(black_box(i))).await.unwrap();
+                    }
+                    let got = t.ask(WorkMsg::Read).await.unwrap();
+                    assert_eq!(got, expected);
+                    got
                 }
-                let got = target.ask(WorkMsg::Read).await.unwrap();
-                assert_eq!(got, cumulative);
-                got
-            })
-        },
-    );
+            },
+        )
+        .await;
+        stop_and_wait(&target).await;
+        sharded.shutdown().await;
+        rec
+    });
 
-    driver.run(sharded.shutdown());
     vec![rec]
 }
 
@@ -952,7 +989,7 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
 
     let region = driver.run(async {
         let cfg = EntityConfig {
-            mailbox: MailboxConfig::bounded(MULTICORE_MAILBOX_CAP).with_batch_size(64),
+            mailbox: MailboxConfig::bounded(MULTICORE_MAILBOX_CAP),
             ..EntityConfig::default()
         };
         let region = sharded
@@ -1111,6 +1148,14 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         Some(String::from("64 concurrent asks across 1k ShardRegion entities"))
     };
 
+    let final_checksum = checksum.load(Ordering::Relaxed);
+    if !mixed_interference {
+        assert_eq!(
+            final_checksum, total_measured,
+            "glommio-actors {bench_name} checksum mismatch"
+        );
+    }
+
     let rec = summarize_histogram(
         GroupId::TailLatency,
         bench_name,
@@ -1120,7 +1165,7 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         total_measured,
         wall_elapsed,
         &merged,
-        checksum.load(Ordering::Relaxed),
+        final_checksum,
         note,
     );
 
@@ -1143,14 +1188,26 @@ fn bench_wal(nvme_dir: &Path) -> Vec<BenchRecord> {
     let _ = fs::remove_dir_all(&tmp_root);
     let _ = fs::remove_dir_all(&nvme_root);
 
-    records.push(run_wal_group_commit(
-        "wal_32_entities_64b_every_batch_tmpfs",
-        &tmp_root.join("g32_sync"),
-        WAL_ENTITIES_32,
-        64,
-        SyncPolicy::EveryBatch,
-        "GlommioWal io_uring on /tmp",
-    ));
+    let tmp_fs = detect_filesystem_type(&std::env::temp_dir());
+    if tmp_fs == "tmpfs" {
+        records.push(run_wal_group_commit(
+            "wal_32_entities_64b_every_batch_tmpfs",
+            &tmp_root.join("g32_sync"),
+            WAL_ENTITIES_32,
+            64,
+            SyncPolicy::EveryBatch,
+            "GlommioWal io_uring on temp_dir (tmpfs)",
+        ));
+    } else {
+        records.push(BenchRecord::not_applicable(
+            GroupId::Wal,
+            "wal_32_entities_64b_every_batch_tmpfs",
+            "glommio-actors",
+            "group-commit",
+            1,
+            &format!("std::env::temp_dir() is {tmp_fs}, not tmpfs"),
+        ));
+    }
     records.push(run_wal_group_commit(
         "wal_32_entities_64b_every_batch_nvme",
         &nvme_root.join("g32_sync"),
@@ -1186,56 +1243,59 @@ fn run_wal_group_commit(
     note: &str,
 ) -> BenchRecord {
     let ex = new_ex();
-    let wal = ex.run(async {
+    ex.run(async {
         let cfg = WalConfig::default()
             .with_segment_size_bytes(256 * 1024 * 1024)
             .with_sync_policy(sync_policy)
             .with_max_batch_ops(num_entities.max(64));
-        GlommioWal::open(dir, cfg).await.expect("open GlommioWal")
-    });
-    let ids: Vec<PersistenceId> = (0..num_entities)
-        .map(|i| PersistenceId::new(format!("ent-{i:04}")))
-        .collect();
-    let seqs = Rc::new(RefCell::new(vec![0u64; num_entities]));
-    let payload = vec![0x5Au8; payload_bytes];
+        let wal = GlommioWal::open(dir, cfg).await.expect("open GlommioWal");
+        let ids: Vec<PersistenceId> = (0..num_entities)
+            .map(|i| PersistenceId::new(format!("ent-{i:04}")))
+            .collect();
+        let seqs = Rc::new(RefCell::new(vec![0u64; num_entities]));
+        let payload = vec![0x5Au8; payload_bytes];
 
-    let rec = measure_sync(
-        GroupId::Wal,
-        bench_name,
-        "glommio-actors",
-        "group-commit",
-        1,
-        num_entities as u64,
-        "events/s",
-        MeasureConfig::HEAVY,
-        Some(note.to_owned()),
-        || {
-            ex.run(async {
-                let mut handles = Vec::with_capacity(num_entities);
-                for (i, id) in ids.iter().enumerate() {
-                    let expected = seqs.borrow()[i];
-                    let w = wal.clone();
-                    let id_c = id.clone();
-                    let p = payload.clone();
-                    handles.push(glommio::spawn_local(async move {
-                        w.append_raw(&id_c, expected, vec![p]).await.unwrap()
-                    }));
+        let rec = measure_async(
+            GroupId::Wal,
+            bench_name,
+            "glommio-actors",
+            "group-commit",
+            1,
+            num_entities as u64,
+            "events/s",
+            MeasureConfig::HEAVY,
+            Some(note.to_owned()),
+            || {
+                let ids_ref = &ids;
+                let seqs_c = Rc::clone(&seqs);
+                let wal_c = wal.clone();
+                let payload_ref = &payload;
+                async move {
+                    let mut handles = Vec::with_capacity(num_entities);
+                    for (i, id) in ids_ref.iter().enumerate() {
+                        let expected = seqs_c.borrow()[i];
+                        let w = wal_c.clone();
+                        let id_c = id.clone();
+                        let p = payload_ref.clone();
+                        handles.push(glommio::spawn_local(async move {
+                            w.append_raw(&id_c, expected, vec![p]).await.unwrap()
+                        }));
+                    }
+                    let mut sum_seq = 0u64;
+                    for (i, h) in handles.into_iter().enumerate() {
+                        let new_seq = h.await;
+                        seqs_c.borrow_mut()[i] = new_seq;
+                        sum_seq = sum_seq.wrapping_add(new_seq);
+                    }
+                    sum_seq
                 }
-                let mut sum_seq = 0u64;
-                for (i, h) in handles.into_iter().enumerate() {
-                    let new_seq = h.await;
-                    seqs.borrow_mut()[i] = new_seq;
-                    sum_seq = sum_seq.wrapping_add(new_seq);
-                }
-                sum_seq
-            })
-        },
-    );
+            },
+        )
+        .await;
 
-    ex.run(async {
         wal.close().await.unwrap();
-    });
-    rec
+        rec
+    })
 }
 
 fn run_wal_recovery(bench_name: &str, dir: &Path) -> BenchRecord {
@@ -1260,24 +1320,25 @@ fn run_wal_recovery(bench_name: &str, dir: &Path) -> BenchRecord {
         wal.close().await.unwrap();
     });
 
-    measure_sync(
-        GroupId::Wal,
-        bench_name,
-        "glommio-actors",
-        "recovery-scan",
-        1,
-        WAL_RECOVERY_FRAMES as u64,
-        "frames/s",
-        MeasureConfig::HEAVY,
-        Some(String::from("GlommioWal::open CRC32C + index rebuild")),
-        || {
-            ex.run(async {
+    ex.run(async {
+        measure_async(
+            GroupId::Wal,
+            bench_name,
+            "glommio-actors",
+            "recovery-scan",
+            1,
+            WAL_RECOVERY_FRAMES as u64,
+            "frames/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("GlommioWal::open CRC32C + index rebuild (warm page cache)")),
+            || async {
                 let wal = GlommioWal::open(dir, cfg).await.unwrap();
                 let frames = wal.recovery_stats().frames_recovered as u64;
                 assert_eq!(frames, WAL_RECOVERY_FRAMES as u64);
                 wal.close().await.unwrap();
                 frames
-            })
-        },
-    )
+            },
+        )
+        .await
+    })
 }

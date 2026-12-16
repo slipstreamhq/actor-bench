@@ -12,15 +12,17 @@ use std::{
 
 use hdrhistogram::Histogram;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
-use tokio::{runtime::Builder, sync::oneshot};
+use tokio::{
+    runtime::Builder,
+    sync::{mpsc, oneshot},
+};
 
 use crate::{
     BURST_MSGS, BenchRecord, DeterministicRng, ENTITY_COUNT, ENTITY_OPS_PER_WORKER, EntityOp,
     FANIN_MSGS_PER_PRODUCER, GroupId, MULTICORE_WORKERS, MeasureConfig, RING_ACTORS, RING_HOPS,
-    RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_TOKENS,
-    SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY, TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS,
-    TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit, generate_entity_schedule, measure_sync,
-    summarize_histogram,
+    RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_TOKENS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
+    TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS, TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit,
+    generate_entity_schedule, measure_async, summarize_histogram,
 };
 
 fn current_thread_rt() -> tokio::runtime::Runtime {
@@ -199,88 +201,91 @@ fn bench_local() -> Vec<BenchRecord> {
     // 1. local_tell_burst_10k
     {
         let rt = current_thread_rt();
-        let (addr, handle) = rt.block_on(async {
-            Actor::spawn(None, CounterActor, 0).await.unwrap()
-        });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_tell_burst_10k",
-            "ractor",
-            "unbounded",
-            1,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Tokio current_thread, unbounded cast")),
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                rt.block_on(async {
-                    for i in 0..BURST_MSGS {
-                        addr.cast(CounterMsg::Add(black_box(i))).unwrap();
+        records.push(rt.block_on(async {
+            let (addr, handle) = Actor::spawn(None, CounterActor, 0).await.unwrap();
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            let rec = measure_async(
+                GroupId::Local,
+                "local_tell_burst_10k",
+                "ractor",
+                "unbounded",
+                1,
+                BURST_MSGS + 1,
+                "msg/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("Tokio current_thread, unbounded cast")),
+                || {
+                    cumulative = cumulative.wrapping_add(expected_step);
+                    let expected = cumulative;
+                    let a = addr.clone();
+                    async move {
+                        for i in 0..BURST_MSGS {
+                            a.cast(CounterMsg::Add(black_box(i))).unwrap();
+                        }
+                        let sum = a.call(CounterMsg::Read, None).await.unwrap().unwrap();
+                        assert_eq!(sum, expected);
+                        sum
                     }
-                    let sum = addr.call(CounterMsg::Read, None).await.unwrap().unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        rt.block_on(async {
+                },
+            )
+            .await;
             addr.stop(None);
             handle.await.unwrap();
-        });
+            rec
+        }));
     }
 
     // 2. local_ask_ping_pong
     {
         const ASKS: u64 = 1_000;
         let rt = current_thread_rt();
-        let (addr, handle) = rt.block_on(async {
-            Actor::spawn(None, CounterActor, 1).await.unwrap()
-        });
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_ask_ping_pong",
-            "ractor",
-            "unbounded",
-            1,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Tokio current_thread")),
-            || {
-                rt.block_on(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        acc += addr.call(CounterMsg::Read, None).await.unwrap().unwrap();
+        records.push(rt.block_on(async {
+            let (addr, handle) = Actor::spawn(None, CounterActor, 1).await.unwrap();
+            let rec = measure_async(
+                GroupId::Local,
+                "local_ask_ping_pong",
+                "ractor",
+                "unbounded",
+                1,
+                ASKS,
+                "asks/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("Tokio current_thread")),
+                || {
+                    let a = addr.clone();
+                    async move {
+                        let mut acc = 0u64;
+                        for _ in 0..ASKS {
+                            acc += a.call(CounterMsg::Read, None).await.unwrap().unwrap();
+                        }
+                        assert_eq!(acc, ASKS);
+                        acc
                     }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        rt.block_on(async {
+                },
+            )
+            .await;
             addr.stop(None);
             handle.await.unwrap();
-        });
+            rec
+        }));
     }
 
     // 3. local_spawn_teardown_1k
     {
         let rt = current_thread_rt();
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_spawn_teardown_1k",
-            "ractor",
-            "unbounded",
-            1,
-            SPAWN_TEARDOWN_ACTORS as u64,
-            "actors/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("Actor::spawn + stop + JoinHandle await")),
-            || {
-                rt.block_on(async {
+        records.push(rt.block_on(async {
+            measure_async(
+                GroupId::Local,
+                "local_spawn_teardown_1k",
+                "ractor",
+                "unbounded",
+                1,
+                SPAWN_TEARDOWN_ACTORS as u64,
+                "actors/s",
+                MeasureConfig::HEAVY,
+                Some(String::from("Actor::spawn + stop + JoinHandle await")),
+                || async {
                     let mut refs = Vec::with_capacity(SPAWN_TEARDOWN_ACTORS);
                     let mut handles = Vec::with_capacity(SPAWN_TEARDOWN_ACTORS);
                     for _ in 0..SPAWN_TEARDOWN_ACTORS {
@@ -303,9 +308,10 @@ fn bench_local() -> Vec<BenchRecord> {
                         h.await.unwrap();
                     }
                     SPAWN_TEARDOWN_ACTORS as u64
-                })
-            },
-        ));
+                },
+            )
+            .await
+        }));
     }
 
     records
@@ -316,124 +322,144 @@ fn bench_local() -> Vec<BenchRecord> {
 // ============================================================================
 
 fn bench_multicore() -> Vec<BenchRecord> {
-    let mut records = Vec::new();
     let rt = multi_thread_rt();
 
-    // 1. xcore_ask_rtt
-    {
-        const ASKS: u64 = 500;
-        let (target, handle) = rt.block_on(async {
-            Actor::spawn(None, CounterActor, 1).await.unwrap()
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "xcore_ask_rtt",
-            "ractor",
-            "unbounded",
-            MULTICORE_WORKERS,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Tokio multi_thread(4), main -> worker")),
-            || {
-                rt.block_on(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        acc += target.call(CounterMsg::Read, None).await.unwrap().unwrap();
-                    }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        rt.block_on(async {
-            target.stop(None);
-            handle.await.unwrap();
-        });
-    }
+    rt.block_on(async {
+        let mut records = Vec::new();
 
-    // 2. xcore_burst_10k
-    {
-        let (target, handle) = rt.block_on(async {
-            Actor::spawn(None, CounterActor, 0).await.unwrap()
-        });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "xcore_burst_10k",
-            "ractor",
-            "unbounded",
-            MULTICORE_WORKERS,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("unbounded cast")),
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                rt.block_on(async {
-                    for i in 0..BURST_MSGS {
-                        target.cast(CounterMsg::Add(black_box(i))).unwrap();
-                    }
-                    let sum = target.call(CounterMsg::Read, None).await.unwrap().unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        rt.block_on(async {
-            target.stop(None);
-            handle.await.unwrap();
-        });
-    }
-
-    // 3. fanin_4to1_40k
-    {
-        let (target, handle) = rt.block_on(async {
-            Actor::spawn(None, CounterActor, 0).await.unwrap()
-        });
-        let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "fanin_4to1_40k",
-            "ractor",
-            "unbounded",
-            MULTICORE_WORKERS,
-            per_round,
-            "msg/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("unbounded cast")),
-            || {
-                cumulative = cumulative.wrapping_add(per_round);
-                rt.block_on(async {
-                    let mut handles = Vec::with_capacity(MULTICORE_WORKERS);
-                    for _ in 0..MULTICORE_WORKERS {
+        // 1. xcore_ask_rtt
+        {
+            const ASKS: u64 = 500;
+            let (target, handle) = Actor::spawn(None, CounterActor, 1).await.unwrap();
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_ask_rtt",
+                    "ractor",
+                    "unbounded",
+                    MULTICORE_WORKERS,
+                    ASKS,
+                    "asks/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("Tokio multi_thread(4), main -> worker")),
+                    || {
                         let t = target.clone();
-                        handles.push(tokio::spawn(async move {
-                            for _ in 0..FANIN_MSGS_PER_PRODUCER {
-                                t.cast(CounterMsg::Add(1)).unwrap();
+                        async move {
+                            let mut acc = 0u64;
+                            for _ in 0..ASKS {
+                                acc += t.call(CounterMsg::Read, None).await.unwrap().unwrap();
                             }
-                        }));
-                    }
-                    for h in handles {
-                        h.await.unwrap();
-                    }
-                    let sum = target.call(CounterMsg::Read, None).await.unwrap().unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        rt.block_on(async {
+                            assert_eq!(acc, ASKS);
+                            acc
+                        }
+                    },
+                )
+                .await,
+            );
             target.stop(None);
             handle.await.unwrap();
-        });
-    }
+        }
 
-    // 4-6. ring_100_actors_10k_hops, ring_100_actors_10k_hops_contiguous, ring_100_actors_64_tokens
-    {
-        let (nodes, handles) = rt.block_on(async {
+        // 2. xcore_burst_10k
+        {
+            let (target, handle) = Actor::spawn(None, CounterActor, 0).await.unwrap();
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_burst_10k",
+                    "ractor",
+                    "unbounded",
+                    MULTICORE_WORKERS,
+                    BURST_MSGS + 1,
+                    "msg/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("unbounded cast")),
+                    || {
+                        cumulative = cumulative.wrapping_add(expected_step);
+                        let expected = cumulative;
+                        let t = target.clone();
+                        async move {
+                            for i in 0..BURST_MSGS {
+                                t.cast(CounterMsg::Add(black_box(i))).unwrap();
+                            }
+                            let sum = t.call(CounterMsg::Read, None).await.unwrap().unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            target.stop(None);
+            handle.await.unwrap();
+        }
+
+        // 3. fanin_4to1_40k (4 pre-spawned persistent producer tasks)
+        {
+            let (target, handle) = Actor::spawn(None, CounterActor, 0).await.unwrap();
+            let mut driver_txs = Vec::with_capacity(MULTICORE_WORKERS);
+            let mut driver_handles = Vec::with_capacity(MULTICORE_WORKERS);
+            for _ in 0..MULTICORE_WORKERS {
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
+                let t = target.clone();
+                driver_handles.push(tokio::spawn(async move {
+                    while let Some(done) = cmd_rx.recv().await {
+                        for _ in 0..FANIN_MSGS_PER_PRODUCER {
+                            t.cast(CounterMsg::Add(1)).unwrap();
+                        }
+                        let _ = done.send(());
+                    }
+                }));
+                driver_txs.push(cmd_tx);
+            }
+            let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
+            let mut cumulative = 0u64;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "fanin_4to1_40k",
+                    "ractor",
+                    "unbounded",
+                    MULTICORE_WORKERS,
+                    per_round,
+                    "msg/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("unbounded cast")),
+                    || {
+                        cumulative = cumulative.wrapping_add(per_round);
+                        let expected = cumulative;
+                        let dtxs = &driver_txs;
+                        let t = target.clone();
+                        async move {
+                            let mut rxs = Vec::with_capacity(dtxs.len());
+                            for dtx in dtxs {
+                                let (tx, rx) = oneshot::channel();
+                                dtx.send(tx).await.unwrap();
+                                rxs.push(rx);
+                            }
+                            for rx in rxs {
+                                rx.await.unwrap();
+                            }
+                            let sum = t.call(CounterMsg::Read, None).await.unwrap().unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            drop(driver_txs);
+            for h in driver_handles {
+                h.await.unwrap();
+            }
+            target.stop(None);
+            handle.await.unwrap();
+        }
+
+        // 4-6. ring_100_actors_10k_hops, contiguous N/A, ring_100_actors_64_tokens
+        {
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             let mut handles = Vec::with_capacity(RING_ACTORS);
             for _ in 0..RING_ACTORS {
@@ -446,101 +472,92 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .cast(RingMsg::SetNext(nodes[(i + 1) % RING_ACTORS].clone()))
                     .unwrap();
             }
-            (nodes, handles)
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_10k_hops",
-            "ractor",
-            "unbounded",
-            MULTICORE_WORKERS,
-            RING_HOPS,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("1 token, Tokio multi_thread(4)")),
-            || {
-                rt.block_on(async {
-                    let (tx, rx) = oneshot::channel();
-                    nodes[0]
-                        .cast(RingMsg::Token {
-                            remaining: RING_HOPS,
-                            done: tx,
-                        })
-                        .unwrap();
-                    assert_eq!(rx.await.unwrap(), 1);
-                    RING_HOPS
-                })
-            },
-        ));
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_10k_hops_contiguous",
-            "ractor",
-            "unbounded",
-            MULTICORE_WORKERS,
-            RING_HOPS,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("1 token, Tokio multi_thread(4) (unpinned)")),
-            || {
-                rt.block_on(async {
-                    let (tx, rx) = oneshot::channel();
-                    nodes[0]
-                        .cast(RingMsg::Token {
-                            remaining: RING_HOPS,
-                            done: tx,
-                        })
-                        .unwrap();
-                    assert_eq!(rx.await.unwrap(), 1);
-                    RING_HOPS
-                })
-            },
-        ));
-        let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_64_tokens",
-            "ractor",
-            "unbounded",
-            MULTICORE_WORKERS,
-            total_hops,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("64 concurrent tokens x 1k hops, multi_thread(4)")),
-            || {
-                rt.block_on(async {
-                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
-                    for t in 0..RING_MULTI_TOKENS {
-                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
-                        let (tx, rx) = oneshot::channel();
-                        nodes[start]
-                            .cast(RingMsg::Token {
-                                remaining: RING_MULTI_HOPS_PER_TOKEN,
-                                done: tx,
-                            })
-                            .unwrap();
-                        rxs.push(rx);
-                    }
-                    let mut completed = 0u64;
-                    for rx in rxs {
-                        completed += rx.await.unwrap();
-                    }
-                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
-                    total_hops
-                })
-            },
-        ));
-        rt.block_on(async {
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_10k_hops",
+                    "ractor",
+                    "unbounded",
+                    MULTICORE_WORKERS,
+                    RING_HOPS,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from(
+                        "1 token, Tokio multi_thread(4) (LIFO co-locates on 1 worker)",
+                    )),
+                    || {
+                        let start = nodes[0].clone();
+                        async move {
+                            let (tx, rx) = oneshot::channel();
+                            start
+                                .cast(RingMsg::Token {
+                                    remaining: RING_HOPS,
+                                    done: tx,
+                                })
+                                .unwrap();
+                            assert_eq!(rx.await.unwrap(), 1);
+                            RING_HOPS
+                        }
+                    },
+                )
+                .await,
+            );
+            records.push(BenchRecord::not_applicable(
+                GroupId::Multicore,
+                "ring_100_actors_10k_hops_contiguous",
+                "ractor",
+                "unbounded",
+                MULTICORE_WORKERS,
+                "Tokio multi_thread(4) has no shard pinning, see ring_100_actors_10k_hops (LIFO single-worker)",
+            ));
+            let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_64_tokens",
+                    "ractor",
+                    "unbounded",
+                    MULTICORE_WORKERS,
+                    total_hops,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("64 concurrent tokens x 1k hops, multi_thread(4)")),
+                    || {
+                        let nodes_ref = &nodes;
+                        async move {
+                            let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                            for t in 0..RING_MULTI_TOKENS {
+                                let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                                let (tx, rx) = oneshot::channel();
+                                nodes_ref[start]
+                                    .cast(RingMsg::Token {
+                                        remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                        done: tx,
+                                    })
+                                    .unwrap();
+                                rxs.push(rx);
+                            }
+                            let mut completed = 0u64;
+                            for rx in rxs {
+                                completed += rx.await.unwrap();
+                            }
+                            assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                            total_hops
+                        }
+                    },
+                )
+                .await,
+            );
             for n in &nodes {
                 n.stop(None);
             }
             for h in handles {
                 h.await.unwrap();
             }
-        });
-    }
+        }
 
-    records
+        records
+    })
 }
 
 // ============================================================================
@@ -561,85 +578,100 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
     let schedules = Arc::new(schedules);
 
     let rt = multi_thread_rt();
-    let (entities, handles) = rt.block_on(async {
+    rt.block_on(async {
         let mut refs = Vec::with_capacity(ENTITY_COUNT);
-        let mut hs = Vec::with_capacity(ENTITY_COUNT);
+        let mut handles = Vec::with_capacity(ENTITY_COUNT);
         for _ in 0..ENTITY_COUNT {
             let (r, h) = Actor::spawn(None, AccountActor, 0).await.unwrap();
             refs.push(r);
-            hs.push(h);
+            handles.push(h);
         }
-        (Arc::new(refs), hs)
-    });
+        let entities = Arc::new(refs);
 
-    let rounds_executed = AtomicU64::new(0);
-    let rec = measure_sync(
-        GroupId::Entities,
-        bench_name,
-        "ractor",
-        "unbounded",
-        MULTICORE_WORKERS,
-        total_ops,
-        "ops/s",
-        MeasureConfig::HEAVY,
-        Some(String::from("static Arc<Vec<ActorRef>> + unbounded cast")),
-        || {
-            rounds_executed.fetch_add(1, Ordering::Relaxed);
-            rt.block_on(async {
-                let mut tasks = Vec::with_capacity(MULTICORE_WORKERS);
-                for w_idx in 0..MULTICORE_WORKERS {
-                    let ents = Arc::clone(&entities);
-                    let sc = Arc::clone(&schedules);
-                    tasks.push(tokio::spawn(async move {
-                        let mut acc = 0u64;
-                        for &op in &sc[w_idx] {
-                            match op {
-                                EntityOp::Deposit { entity_id, amount } => {
-                                    ents[entity_id].cast(AccountMsg::Deposit(amount)).unwrap();
-                                }
-                                EntityOp::Balance { entity_id } => {
-                                    let b = ents[entity_id]
-                                        .call(AccountMsg::Balance, None)
-                                        .await
-                                        .unwrap()
-                                        .unwrap();
-                                    acc = acc.wrapping_add(b);
-                                }
+        let mut driver_txs = Vec::with_capacity(MULTICORE_WORKERS);
+        let mut driver_handles = Vec::with_capacity(MULTICORE_WORKERS);
+        for w_idx in 0..MULTICORE_WORKERS {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<u64>>(1);
+            let ents = Arc::clone(&entities);
+            let sc = Arc::clone(&schedules);
+            driver_handles.push(tokio::spawn(async move {
+                while let Some(done) = cmd_rx.recv().await {
+                    let mut acc = 0u64;
+                    for &op in &sc[w_idx] {
+                        match op {
+                            EntityOp::Deposit { entity_id, amount } => {
+                                ents[entity_id].cast(AccountMsg::Deposit(amount)).unwrap();
+                            }
+                            EntityOp::Balance { entity_id } => {
+                                let b = ents[entity_id]
+                                    .call(AccountMsg::Balance, None)
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                                acc = acc.wrapping_add(b);
                             }
                         }
-                        acc
-                    }));
+                    }
+                    let _ = done.send(acc);
                 }
-                let mut total = 0u64;
-                for t in tasks {
-                    total = total.wrapping_add(t.await.unwrap());
-                }
-                total
-            })
-        },
-    );
-
-    let expected_total = rounds_executed
-        .load(Ordering::Relaxed)
-        .wrapping_mul(expected_deposits);
-    let actual_total: u64 = rt.block_on(async {
-        let mut sum = 0u64;
-        for a in entities.iter() {
-            sum = sum.wrapping_add(a.call(AccountMsg::Balance, None).await.unwrap().unwrap());
+            }));
+            driver_txs.push(cmd_tx);
         }
-        sum
-    });
-    assert_eq!(actual_total, expected_total, "ractor {bench_name} lost deposits");
 
-    rt.block_on(async {
+        let rounds_executed = AtomicU64::new(0);
+        let rec = measure_async(
+            GroupId::Entities,
+            bench_name,
+            "ractor",
+            "unbounded",
+            MULTICORE_WORKERS,
+            total_ops,
+            "ops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("static Arc<Vec<ActorRef>> + unbounded cast")),
+            || {
+                rounds_executed.fetch_add(1, Ordering::Relaxed);
+                let dtxs = &driver_txs;
+                async move {
+                    let mut rxs = Vec::with_capacity(dtxs.len());
+                    for dtx in dtxs {
+                        let (tx, rx) = oneshot::channel();
+                        dtx.send(tx).await.unwrap();
+                        rxs.push(rx);
+                    }
+                    let mut total = 0u64;
+                    for rx in rxs {
+                        total = total.wrapping_add(rx.await.unwrap());
+                    }
+                    total
+                }
+            },
+        )
+        .await;
+
+        drop(driver_txs);
+        for h in driver_handles {
+            h.await.unwrap();
+        }
+
+        let expected_total = rounds_executed
+            .load(Ordering::Relaxed)
+            .wrapping_mul(expected_deposits);
+        let mut actual_total = 0u64;
+        for a in entities.iter() {
+            actual_total = actual_total
+                .wrapping_add(a.call(AccountMsg::Balance, None).await.unwrap().unwrap());
+        }
+        assert_eq!(actual_total, expected_total, "ractor {bench_name} lost deposits");
+
         for a in entities.iter() {
             a.stop(None);
         }
         for h in handles {
             h.await.unwrap();
         }
-    });
-    rec
+        rec
+    })
 }
 
 // ============================================================================
@@ -763,6 +795,14 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         Some(String::from("Tokio multi_thread(4), 64 concurrent asks across 1k entities"))
     };
 
+    let final_checksum = checksum.load(Ordering::Relaxed);
+    if !mixed_interference {
+        assert_eq!(
+            final_checksum, total_measured,
+            "ractor {bench_name} checksum mismatch"
+        );
+    }
+
     summarize_histogram(
         GroupId::TailLatency,
         bench_name,
@@ -772,7 +812,7 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         total_measured,
         wall_elapsed,
         &merged,
-        checksum.load(Ordering::Relaxed),
+        final_checksum,
         note,
     )
 }

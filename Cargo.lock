@@ -1071,7 +1071,6 @@ dependencies = [
  "kameo_macros",
  "serde",
  "tokio",
- "tracing",
 ]
 
 [[package]]

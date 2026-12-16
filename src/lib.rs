@@ -11,6 +11,7 @@ pub mod hw;
 use std::{
     collections::BTreeMap,
     fmt,
+    future::Future,
     hint::black_box,
     time::{Duration, Instant},
 };
@@ -444,6 +445,56 @@ where
     )
 }
 
+/// Async equivalent of [`measure_sync`] keeping every round inside one outer
+/// executor invocation so per-round `block_on`/`ex.run` re-entry never skews timing.
+#[allow(clippy::too_many_arguments)]
+pub async fn measure_async<F, Fut>(
+    group: GroupId,
+    bench: &str,
+    engine: &str,
+    mailbox: &str,
+    cores: usize,
+    ops_per_round: u64,
+    unit: &str,
+    cfg: MeasureConfig,
+    note: Option<String>,
+    mut run_round: F,
+) -> BenchRecord
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = u64>,
+{
+    for _ in 0..cfg.warmup_rounds {
+        let _ = black_box(run_round().await);
+    }
+
+    let mut samples_ns = Vec::with_capacity(cfg.min_rounds);
+    let mut last_checksum = 0u64;
+    let total_start = Instant::now();
+
+    while samples_ns.len() < cfg.max_rounds
+        && (samples_ns.len() < cfg.min_rounds || total_start.elapsed() < cfg.min_total_duration)
+    {
+        let t0 = Instant::now();
+        last_checksum = black_box(run_round().await);
+        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+        samples_ns.push(elapsed_ns.max(1.0));
+    }
+
+    summarize_samples(
+        group,
+        bench,
+        engine,
+        mailbox,
+        cores,
+        ops_per_round,
+        unit,
+        &mut samples_ns,
+        last_checksum,
+        note,
+    )
+}
+
 /// Summarizes a completed latency histogram + total wall elapsed time into a [`BenchRecord`].
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_histogram(
@@ -586,7 +637,7 @@ pub fn render_markdown_report(report: &RunReport) -> String {
     ));
     out.push_str(&format!("- **Compiler:** `{}`\n", report.hardware.rustc_version));
     out.push_str(&format!(
-        "- **Filesystems:** `/tmp` = `{}`, NVMe WAL dir = `{}`\n",
+        "- **Filesystems:** `temp_dir` = `{}`, NVMe WAL dir = `{}`\n",
         report.hardware.tmp_fs, report.hardware.nvme_fs
     ));
     out.push_str("- **Crate versions:**\n");

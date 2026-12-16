@@ -138,14 +138,24 @@ fn run_orchestrator(
     );
 
     let mut all_records: Vec<BenchRecord> = Vec::new();
-    for group in &selected_groups {
-        let group_engines: Vec<EngineId> = selected_engines
+    for (group_idx, group) in selected_groups.iter().enumerate() {
+        let mut group_engines: Vec<(usize, EngineId)> = selected_engines
             .iter()
             .copied()
-            .filter(|e| *group != GroupId::Wal || EngineId::WAL_ENGINES.contains(e))
+            .enumerate()
+            .filter(|(_, e)| *group != GroupId::Wal || EngineId::WAL_ENGINES.contains(e))
             .collect();
 
-        for engine in group_engines {
+        // Rotate execution order across groups to avoid systematic first-runner thermal drift,
+        // then restore canonical EngineId display order before merging into the report.
+        if !group_engines.is_empty() {
+            let rot = group_idx % group_engines.len();
+            group_engines.rotate_left(rot);
+        }
+
+        let mut group_results: Vec<(usize, Vec<BenchRecord>)> =
+            Vec::with_capacity(group_engines.len());
+        for (canonical_idx, engine) in group_engines {
             eprintln!("==> running group={} engine={} (isolated process)...", group, engine);
             let output = Command::new(&exe)
                 .arg("worker")
@@ -170,6 +180,11 @@ fn run_orchestrator(
             let records: Vec<BenchRecord> = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
                 panic!("failed to parse JSON from worker {engine}/{group}: {e}\nraw:\n{stdout}")
             });
+            group_results.push((canonical_idx, records));
+        }
+
+        group_results.sort_by_key(|(idx, _)| *idx);
+        for (_, records) in group_results {
             all_records.extend(records);
         }
     }

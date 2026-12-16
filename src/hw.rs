@@ -75,7 +75,7 @@ impl HardwareProfile {
             }
         }
 
-        let tmp_fs = detect_filesystem_type(Path::new("/tmp"));
+        let tmp_fs = detect_filesystem_type(&std::env::temp_dir());
         let nvme_fs = detect_filesystem_type(nvme_dir);
 
         Self {

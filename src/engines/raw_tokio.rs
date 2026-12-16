@@ -20,9 +20,9 @@ use crate::{
     BenchRecord, DeterministicRng, ENTITY_COUNT, ENTITY_OPS_PER_WORKER, EntityOp,
     FANIN_MSGS_PER_PRODUCER, GroupId, LOCAL_MAILBOX_CAP, MULTICORE_MAILBOX_CAP, MULTICORE_WORKERS,
     MeasureConfig, RING_ACTORS, RING_HOPS, RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_MAILBOX_CAP,
-    RING_MULTI_TOKENS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
-    TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS, TAIL_WARMUP_ASKS, burst_expected_sum,
-    cpu_work_unit, generate_entity_schedule, measure_sync, summarize_histogram,
+    RING_MULTI_TOKENS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY, TAIL_HEAVY_WORK_ITERS,
+    TAIL_MEASURED_ASKS, TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit,
+    generate_entity_schedule, measure_async, summarize_histogram,
 };
 
 fn current_thread_rt() -> tokio::runtime::Runtime {
@@ -106,84 +106,95 @@ fn bench_local() -> Vec<BenchRecord> {
     // 1. local_tell_burst_10k
     {
         let rt = current_thread_rt();
-        let (tx, handle) = rt.block_on(async { spawn_counter(LOCAL_MAILBOX_CAP, 0) });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_tell_burst_10k",
-            "raw-tokio",
-            &mb_label,
-            1,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("bare mpsc::channel reference floor")),
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                rt.block_on(async {
-                    for i in 0..BURST_MSGS {
-                        tx.send(CounterMsg::Add(black_box(i))).await.unwrap();
+        records.push(rt.block_on(async {
+            let (tx, handle) = spawn_counter(LOCAL_MAILBOX_CAP, 0);
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            let rec = measure_async(
+                GroupId::Local,
+                "local_tell_burst_10k",
+                "raw-tokio",
+                &mb_label,
+                1,
+                BURST_MSGS + 1,
+                "msg/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("bare mpsc::channel reference floor")),
+                || {
+                    cumulative = cumulative.wrapping_add(expected_step);
+                    let expected = cumulative;
+                    let t = tx.clone();
+                    async move {
+                        for i in 0..BURST_MSGS {
+                            t.send(CounterMsg::Add(black_box(i))).await.unwrap();
+                        }
+                        let (rtx, rrx) = oneshot::channel();
+                        t.send(CounterMsg::Read(rtx)).await.unwrap();
+                        let sum = rrx.await.unwrap();
+                        assert_eq!(sum, expected);
+                        sum
                     }
-                    let (rtx, rrx) = oneshot::channel();
-                    tx.send(CounterMsg::Read(rtx)).await.unwrap();
-                    let sum = rrx.await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        drop(tx);
-        rt.block_on(handle).unwrap();
+                },
+            )
+            .await;
+            drop(tx);
+            handle.await.unwrap();
+            rec
+        }));
     }
 
     // 2. local_ask_ping_pong
     {
         const ASKS: u64 = 1_000;
         let rt = current_thread_rt();
-        let (tx, handle) = rt.block_on(async { spawn_counter(LOCAL_MAILBOX_CAP, 1) });
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_ask_ping_pong",
-            "raw-tokio",
-            &mb_label,
-            1,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("bare mpsc + oneshot reference floor")),
-            || {
-                rt.block_on(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        let (rtx, rrx) = oneshot::channel();
-                        tx.send(CounterMsg::Read(rtx)).await.unwrap();
-                        acc += rrx.await.unwrap();
+        records.push(rt.block_on(async {
+            let (tx, handle) = spawn_counter(LOCAL_MAILBOX_CAP, 1);
+            let rec = measure_async(
+                GroupId::Local,
+                "local_ask_ping_pong",
+                "raw-tokio",
+                &mb_label,
+                1,
+                ASKS,
+                "asks/s",
+                MeasureConfig::STANDARD,
+                Some(String::from("bare mpsc + oneshot reference floor")),
+                || {
+                    let t = tx.clone();
+                    async move {
+                        let mut acc = 0u64;
+                        for _ in 0..ASKS {
+                            let (rtx, rrx) = oneshot::channel();
+                            t.send(CounterMsg::Read(rtx)).await.unwrap();
+                            acc += rrx.await.unwrap();
+                        }
+                        assert_eq!(acc, ASKS);
+                        acc
                     }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        drop(tx);
-        rt.block_on(handle).unwrap();
+                },
+            )
+            .await;
+            drop(tx);
+            handle.await.unwrap();
+            rec
+        }));
     }
 
     // 3. local_spawn_teardown_1k
     {
         let rt = current_thread_rt();
-        records.push(measure_sync(
-            GroupId::Local,
-            "local_spawn_teardown_1k",
-            "raw-tokio",
-            &mb_label,
-            1,
-            SPAWN_TEARDOWN_ACTORS as u64,
-            "actors/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("drop senders + JoinHandle await")),
-            || {
-                rt.block_on(async {
+        records.push(rt.block_on(async {
+            measure_async(
+                GroupId::Local,
+                "local_spawn_teardown_1k",
+                "raw-tokio",
+                &mb_label,
+                1,
+                SPAWN_TEARDOWN_ACTORS as u64,
+                "actors/s",
+                MeasureConfig::HEAVY,
+                Some(String::from("drop senders + JoinHandle await")),
+                || async {
                     let mut txs = Vec::with_capacity(SPAWN_TEARDOWN_ACTORS);
                     let mut handles = Vec::with_capacity(SPAWN_TEARDOWN_ACTORS);
                     for _ in 0..SPAWN_TEARDOWN_ACTORS {
@@ -199,9 +210,10 @@ fn bench_local() -> Vec<BenchRecord> {
                         h.await.unwrap();
                     }
                     SPAWN_TEARDOWN_ACTORS as u64
-                })
-            },
-        ));
+                },
+            )
+            .await
+        }));
     }
 
     records
@@ -212,119 +224,151 @@ fn bench_local() -> Vec<BenchRecord> {
 // ============================================================================
 
 fn bench_multicore() -> Vec<BenchRecord> {
-    let mut records = Vec::new();
     let mb_label = format!("bounded({MULTICORE_MAILBOX_CAP})");
     let rt = multi_thread_rt();
 
-    // 1. xcore_ask_rtt
-    {
-        const ASKS: u64 = 500;
-        let (tx, handle) = rt.block_on(async { spawn_counter(MULTICORE_MAILBOX_CAP, 1) });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "xcore_ask_rtt",
-            "raw-tokio",
-            &mb_label,
-            MULTICORE_WORKERS,
-            ASKS,
-            "asks/s",
-            MeasureConfig::STANDARD,
-            Some(String::from("Tokio multi_thread(4), main -> worker")),
-            || {
-                rt.block_on(async {
-                    let mut acc = 0u64;
-                    for _ in 0..ASKS {
-                        let (rtx, rrx) = oneshot::channel();
-                        tx.send(CounterMsg::Read(rtx)).await.unwrap();
-                        acc += rrx.await.unwrap();
-                    }
-                    assert_eq!(acc, ASKS);
-                    acc
-                })
-            },
-        ));
-        drop(tx);
-        rt.block_on(handle).unwrap();
-    }
+    rt.block_on(async {
+        let mut records = Vec::new();
 
-    // 2. xcore_burst_10k
-    {
-        let (tx, handle) = rt.block_on(async { spawn_counter(MULTICORE_MAILBOX_CAP, 0) });
-        let expected_step = burst_expected_sum(BURST_MSGS);
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "xcore_burst_10k",
-            "raw-tokio",
-            &mb_label,
-            MULTICORE_WORKERS,
-            BURST_MSGS + 1,
-            "msg/s",
-            MeasureConfig::STANDARD,
-            None,
-            || {
-                cumulative = cumulative.wrapping_add(expected_step);
-                rt.block_on(async {
-                    for i in 0..BURST_MSGS {
-                        tx.send(CounterMsg::Add(black_box(i))).await.unwrap();
-                    }
-                    let (rtx, rrx) = oneshot::channel();
-                    tx.send(CounterMsg::Read(rtx)).await.unwrap();
-                    let sum = rrx.await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        drop(tx);
-        rt.block_on(handle).unwrap();
-    }
-
-    // 3. fanin_4to1_40k
-    {
-        let (tx, handle) = rt.block_on(async { spawn_counter(MULTICORE_MAILBOX_CAP, 0) });
-        let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
-        let mut cumulative = 0u64;
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "fanin_4to1_40k",
-            "raw-tokio",
-            &mb_label,
-            MULTICORE_WORKERS,
-            per_round,
-            "msg/s",
-            MeasureConfig::HEAVY,
-            None,
-            || {
-                cumulative = cumulative.wrapping_add(per_round);
-                rt.block_on(async {
-                    let mut handles = Vec::with_capacity(MULTICORE_WORKERS);
-                    for _ in 0..MULTICORE_WORKERS {
+        // 1. xcore_ask_rtt
+        {
+            const ASKS: u64 = 500;
+            let (tx, handle) = spawn_counter(MULTICORE_MAILBOX_CAP, 1);
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_ask_rtt",
+                    "raw-tokio",
+                    &mb_label,
+                    MULTICORE_WORKERS,
+                    ASKS,
+                    "asks/s",
+                    MeasureConfig::STANDARD,
+                    Some(String::from("Tokio multi_thread(4), main -> worker")),
+                    || {
                         let t = tx.clone();
-                        handles.push(tokio::spawn(async move {
-                            for _ in 0..FANIN_MSGS_PER_PRODUCER {
-                                t.send(CounterMsg::Add(1)).await.unwrap();
+                        async move {
+                            let mut acc = 0u64;
+                            for _ in 0..ASKS {
+                                let (rtx, rrx) = oneshot::channel();
+                                t.send(CounterMsg::Read(rtx)).await.unwrap();
+                                acc += rrx.await.unwrap();
                             }
-                        }));
-                    }
-                    for h in handles {
-                        h.await.unwrap();
-                    }
-                    let (rtx, rrx) = oneshot::channel();
-                    tx.send(CounterMsg::Read(rtx)).await.unwrap();
-                    let sum = rrx.await.unwrap();
-                    assert_eq!(sum, cumulative);
-                    sum
-                })
-            },
-        ));
-        drop(tx);
-        rt.block_on(handle).unwrap();
-    }
+                            assert_eq!(acc, ASKS);
+                            acc
+                        }
+                    },
+                )
+                .await,
+            );
+            drop(tx);
+            handle.await.unwrap();
+        }
 
-    // 4-5. ring_100_actors_10k_hops & ring_100_actors_10k_hops_contiguous
-    {
-        let (nodes, handles) = rt.block_on(async {
+        // 2. xcore_burst_10k
+        {
+            let (tx, handle) = spawn_counter(MULTICORE_MAILBOX_CAP, 0);
+            let expected_step = burst_expected_sum(BURST_MSGS);
+            let mut cumulative = 0u64;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "xcore_burst_10k",
+                    "raw-tokio",
+                    &mb_label,
+                    MULTICORE_WORKERS,
+                    BURST_MSGS + 1,
+                    "msg/s",
+                    MeasureConfig::STANDARD,
+                    None,
+                    || {
+                        cumulative = cumulative.wrapping_add(expected_step);
+                        let expected = cumulative;
+                        let t = tx.clone();
+                        async move {
+                            for i in 0..BURST_MSGS {
+                                t.send(CounterMsg::Add(black_box(i))).await.unwrap();
+                            }
+                            let (rtx, rrx) = oneshot::channel();
+                            t.send(CounterMsg::Read(rtx)).await.unwrap();
+                            let sum = rrx.await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            drop(tx);
+            handle.await.unwrap();
+        }
+
+        // 3. fanin_4to1_40k (4 pre-spawned persistent producer tasks)
+        {
+            let (tx, handle) = spawn_counter(MULTICORE_MAILBOX_CAP, 0);
+            let mut driver_txs = Vec::with_capacity(MULTICORE_WORKERS);
+            let mut driver_handles = Vec::with_capacity(MULTICORE_WORKERS);
+            for _ in 0..MULTICORE_WORKERS {
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
+                let t = tx.clone();
+                driver_handles.push(tokio::spawn(async move {
+                    while let Some(done) = cmd_rx.recv().await {
+                        for _ in 0..FANIN_MSGS_PER_PRODUCER {
+                            t.send(CounterMsg::Add(1)).await.unwrap();
+                        }
+                        let _ = done.send(());
+                    }
+                }));
+                driver_txs.push(cmd_tx);
+            }
+            let per_round = (MULTICORE_WORKERS as u64) * FANIN_MSGS_PER_PRODUCER;
+            let mut cumulative = 0u64;
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "fanin_4to1_40k",
+                    "raw-tokio",
+                    &mb_label,
+                    MULTICORE_WORKERS,
+                    per_round,
+                    "msg/s",
+                    MeasureConfig::HEAVY,
+                    None,
+                    || {
+                        cumulative = cumulative.wrapping_add(per_round);
+                        let expected = cumulative;
+                        let dtxs = &driver_txs;
+                        let t = tx.clone();
+                        async move {
+                            let mut rxs = Vec::with_capacity(dtxs.len());
+                            for dtx in dtxs {
+                                let (done_tx, done_rx) = oneshot::channel();
+                                dtx.send(done_tx).await.unwrap();
+                                rxs.push(done_rx);
+                            }
+                            for rx in rxs {
+                                rx.await.unwrap();
+                            }
+                            let (rtx, rrx) = oneshot::channel();
+                            t.send(CounterMsg::Read(rtx)).await.unwrap();
+                            let sum = rrx.await.unwrap();
+                            assert_eq!(sum, expected);
+                            sum
+                        }
+                    },
+                )
+                .await,
+            );
+            drop(driver_txs);
+            for h in driver_handles {
+                h.await.unwrap();
+            }
+            drop(tx);
+            handle.await.unwrap();
+        }
+
+        // 4-5. ring_100_actors_10k_hops + contiguous N/A
+        {
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             let mut handles = Vec::with_capacity(RING_ACTORS);
             for _ in 0..RING_ACTORS {
@@ -358,70 +402,57 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .await
                     .unwrap();
             }
-            (nodes, handles)
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_10k_hops",
-            "raw-tokio",
-            "bounded(64)",
-            MULTICORE_WORKERS,
-            RING_HOPS,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("1 token, Tokio multi_thread(4)")),
-            || {
-                rt.block_on(async {
-                    let (tx, rx) = oneshot::channel();
-                    nodes[0]
-                        .send(RingMsg::Token {
-                            remaining: RING_HOPS,
-                            done: tx,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(rx.await.unwrap(), 1);
-                    RING_HOPS
-                })
-            },
-        ));
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_10k_hops_contiguous",
-            "raw-tokio",
-            "bounded(64)",
-            MULTICORE_WORKERS,
-            RING_HOPS,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("1 token, Tokio multi_thread(4) (unpinned)")),
-            || {
-                rt.block_on(async {
-                    let (tx, rx) = oneshot::channel();
-                    nodes[0]
-                        .send(RingMsg::Token {
-                            remaining: RING_HOPS,
-                            done: tx,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(rx.await.unwrap(), 1);
-                    RING_HOPS
-                })
-            },
-        ));
-        drop(nodes);
-        rt.block_on(async {
-            for h in handles {
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_10k_hops",
+                    "raw-tokio",
+                    "bounded(64)",
+                    MULTICORE_WORKERS,
+                    RING_HOPS,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from(
+                        "1 token, Tokio multi_thread(4) (LIFO co-locates on 1 worker)",
+                    )),
+                    || {
+                        let start = nodes[0].clone();
+                        async move {
+                            let (tx, rx) = oneshot::channel();
+                            start
+                                .send(RingMsg::Token {
+                                    remaining: RING_HOPS,
+                                    done: tx,
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(rx.await.unwrap(), 1);
+                            RING_HOPS
+                        }
+                    },
+                )
+                .await,
+            );
+            records.push(BenchRecord::not_applicable(
+                GroupId::Multicore,
+                "ring_100_actors_10k_hops_contiguous",
+                "raw-tokio",
+                "bounded(64)",
+                MULTICORE_WORKERS,
+                "Tokio multi_thread(4) has no shard pinning, see ring_100_actors_10k_hops (LIFO single-worker)",
+            ));
+            drop(nodes);
+            for h in &handles {
                 h.abort();
             }
-        });
-    }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
 
-    // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops)
-    {
-        let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
-        let (nodes, handles) = rt.block_on(async {
+        // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops)
+        {
+            let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             let mut handles = Vec::with_capacity(RING_ACTORS);
             for _ in 0..RING_ACTORS {
@@ -455,51 +486,55 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     .await
                     .unwrap();
             }
-            (nodes, handles)
-        });
-        records.push(measure_sync(
-            GroupId::Multicore,
-            "ring_100_actors_64_tokens",
-            "raw-tokio",
-            &format!("bounded({RING_MULTI_MAILBOX_CAP})"),
-            MULTICORE_WORKERS,
-            total_hops,
-            "hops/s",
-            MeasureConfig::HEAVY,
-            Some(String::from("64 concurrent tokens x 1k hops, multi_thread(4)")),
-            || {
-                rt.block_on(async {
-                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
-                    for t in 0..RING_MULTI_TOKENS {
-                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
-                        let (tx, rx) = oneshot::channel();
-                        nodes[start]
-                            .send(RingMsg::Token {
-                                remaining: RING_MULTI_HOPS_PER_TOKEN,
-                                done: tx,
-                            })
-                            .await
-                            .unwrap();
-                        rxs.push(rx);
-                    }
-                    let mut completed = 0u64;
-                    for rx in rxs {
-                        completed += rx.await.unwrap();
-                    }
-                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
-                    total_hops
-                })
-            },
-        ));
-        drop(nodes);
-        rt.block_on(async {
-            for h in handles {
+            records.push(
+                measure_async(
+                    GroupId::Multicore,
+                    "ring_100_actors_64_tokens",
+                    "raw-tokio",
+                    &format!("bounded({RING_MULTI_MAILBOX_CAP})"),
+                    MULTICORE_WORKERS,
+                    total_hops,
+                    "hops/s",
+                    MeasureConfig::HEAVY,
+                    Some(String::from("64 concurrent tokens x 1k hops, multi_thread(4)")),
+                    || {
+                        let nodes_ref = &nodes;
+                        async move {
+                            let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                            for t in 0..RING_MULTI_TOKENS {
+                                let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                                let (tx, rx) = oneshot::channel();
+                                nodes_ref[start]
+                                    .send(RingMsg::Token {
+                                        remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                        done: tx,
+                                    })
+                                    .await
+                                    .unwrap();
+                                rxs.push(rx);
+                            }
+                            let mut completed = 0u64;
+                            for rx in rxs {
+                                completed += rx.await.unwrap();
+                            }
+                            assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                            total_hops
+                        }
+                    },
+                )
+                .await,
+            );
+            drop(nodes);
+            for h in &handles {
                 h.abort();
             }
-        });
-    }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
 
-    records
+        records
+    })
 }
 
 // ============================================================================
@@ -513,36 +548,33 @@ fn bench_entities() -> Vec<BenchRecord> {
     ]
 }
 
-fn spawn_accounts(
-    rt: &tokio::runtime::Runtime,
+fn spawn_accounts_in_rt(
     init: u64,
 ) -> (Arc<Vec<mpsc::Sender<AccountMsg>>>, Vec<tokio::task::JoinHandle<()>>) {
-    rt.block_on(async {
-        let mut txs = Vec::with_capacity(ENTITY_COUNT);
-        let mut hs = Vec::with_capacity(ENTITY_COUNT);
-        for _ in 0..ENTITY_COUNT {
-            let (tx, mut rx) = mpsc::channel::<AccountMsg>(MULTICORE_MAILBOX_CAP);
-            let h = tokio::spawn(async move {
-                let mut balance = init;
-                while let Some(msg) = rx.recv().await {
-                    match msg {
-                        AccountMsg::Deposit(v) => balance = balance.wrapping_add(v),
-                        AccountMsg::Balance(r) => {
-                            let _ = r.send(balance);
-                        }
-                        AccountMsg::HeavyWork(seed, r) => {
-                            let v = cpu_work_unit(seed, TAIL_HEAVY_WORK_ITERS);
-                            balance = balance.wrapping_add(v & 1);
-                            let _ = r.send(balance ^ v);
-                        }
+    let mut txs = Vec::with_capacity(ENTITY_COUNT);
+    let mut hs = Vec::with_capacity(ENTITY_COUNT);
+    for _ in 0..ENTITY_COUNT {
+        let (tx, mut rx) = mpsc::channel::<AccountMsg>(MULTICORE_MAILBOX_CAP);
+        let h = tokio::spawn(async move {
+            let mut balance = init;
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    AccountMsg::Deposit(v) => balance = balance.wrapping_add(v),
+                    AccountMsg::Balance(r) => {
+                        let _ = r.send(balance);
+                    }
+                    AccountMsg::HeavyWork(seed, r) => {
+                        let v = cpu_work_unit(seed, TAIL_HEAVY_WORK_ITERS);
+                        balance = balance.wrapping_add(v & 1);
+                        let _ = r.send(balance ^ v);
                     }
                 }
-            });
-            txs.push(tx);
-            hs.push(h);
-        }
-        (Arc::new(txs), hs)
-    })
+            }
+        });
+        txs.push(tx);
+        hs.push(h);
+    }
+    (Arc::new(txs), hs)
 }
 
 fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
@@ -553,73 +585,89 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
     let schedules = Arc::new(schedules);
 
     let rt = multi_thread_rt();
-    let (entities, handles) = spawn_accounts(&rt, 0);
+    rt.block_on(async {
+        let (entities, handles) = spawn_accounts_in_rt(0);
 
-    let rounds_executed = AtomicU64::new(0);
-    let rec = measure_sync(
-        GroupId::Entities,
-        bench_name,
-        "raw-tokio",
-        &mb_label,
-        MULTICORE_WORKERS,
-        total_ops,
-        "ops/s",
-        MeasureConfig::HEAVY,
-        Some(String::from("static Arc<Vec<mpsc::Sender>> floor")),
-        || {
-            rounds_executed.fetch_add(1, Ordering::Relaxed);
-            rt.block_on(async {
-                let mut tasks = Vec::with_capacity(MULTICORE_WORKERS);
-                for w_idx in 0..MULTICORE_WORKERS {
-                    let ents = Arc::clone(&entities);
-                    let sc = Arc::clone(&schedules);
-                    tasks.push(tokio::spawn(async move {
-                        let mut acc = 0u64;
-                        for &op in &sc[w_idx] {
-                            match op {
-                                EntityOp::Deposit { entity_id, amount } => {
-                                    ents[entity_id].send(AccountMsg::Deposit(amount)).await.unwrap();
-                                }
-                                EntityOp::Balance { entity_id } => {
-                                    let (rtx, rrx) = oneshot::channel();
-                                    ents[entity_id].send(AccountMsg::Balance(rtx)).await.unwrap();
-                                    acc = acc.wrapping_add(rrx.await.unwrap());
-                                }
+        let mut driver_txs = Vec::with_capacity(MULTICORE_WORKERS);
+        let mut driver_handles = Vec::with_capacity(MULTICORE_WORKERS);
+        for w_idx in 0..MULTICORE_WORKERS {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<u64>>(1);
+            let ents = Arc::clone(&entities);
+            let sc = Arc::clone(&schedules);
+            driver_handles.push(tokio::spawn(async move {
+                while let Some(done) = cmd_rx.recv().await {
+                    let mut acc = 0u64;
+                    for &op in &sc[w_idx] {
+                        match op {
+                            EntityOp::Deposit { entity_id, amount } => {
+                                ents[entity_id].send(AccountMsg::Deposit(amount)).await.unwrap();
+                            }
+                            EntityOp::Balance { entity_id } => {
+                                let (rtx, rrx) = oneshot::channel();
+                                ents[entity_id].send(AccountMsg::Balance(rtx)).await.unwrap();
+                                acc = acc.wrapping_add(rrx.await.unwrap());
                             }
                         }
-                        acc
-                    }));
+                    }
+                    let _ = done.send(acc);
                 }
-                let mut total = 0u64;
-                for t in tasks {
-                    total = total.wrapping_add(t.await.unwrap());
-                }
-                total
-            })
-        },
-    );
+            }));
+            driver_txs.push(cmd_tx);
+        }
 
-    let expected_total = rounds_executed
-        .load(Ordering::Relaxed)
-        .wrapping_mul(expected_deposits);
-    let actual_total: u64 = rt.block_on(async {
-        let mut sum = 0u64;
+        let rounds_executed = AtomicU64::new(0);
+        let rec = measure_async(
+            GroupId::Entities,
+            bench_name,
+            "raw-tokio",
+            &mb_label,
+            MULTICORE_WORKERS,
+            total_ops,
+            "ops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("static Arc<Vec<mpsc::Sender>> floor")),
+            || {
+                rounds_executed.fetch_add(1, Ordering::Relaxed);
+                let dtxs = &driver_txs;
+                async move {
+                    let mut rxs = Vec::with_capacity(dtxs.len());
+                    for dtx in dtxs {
+                        let (tx, rx) = oneshot::channel();
+                        dtx.send(tx).await.unwrap();
+                        rxs.push(rx);
+                    }
+                    let mut total = 0u64;
+                    for rx in rxs {
+                        total = total.wrapping_add(rx.await.unwrap());
+                    }
+                    total
+                }
+            },
+        )
+        .await;
+
+        drop(driver_txs);
+        for h in driver_handles {
+            h.await.unwrap();
+        }
+
+        let expected_total = rounds_executed
+            .load(Ordering::Relaxed)
+            .wrapping_mul(expected_deposits);
+        let mut actual_total = 0u64;
         for a in entities.iter() {
             let (rtx, rrx) = oneshot::channel();
             a.send(AccountMsg::Balance(rtx)).await.unwrap();
-            sum = sum.wrapping_add(rrx.await.unwrap());
+            actual_total = actual_total.wrapping_add(rrx.await.unwrap());
         }
-        sum
-    });
-    assert_eq!(actual_total, expected_total, "raw-tokio {bench_name} lost deposits");
+        assert_eq!(actual_total, expected_total, "raw-tokio {bench_name} lost deposits");
 
-    drop(entities);
-    rt.block_on(async {
+        drop(entities);
         for h in handles {
             h.await.unwrap();
         }
-    });
-    rec
+        rec
+    })
 }
 
 // ============================================================================
@@ -629,9 +677,9 @@ fn run_entity_workload(bench_name: &str, skewed: bool) -> BenchRecord {
 fn bench_backpressure() -> Vec<BenchRecord> {
     let mb_label = format!("bounded({BACKPRESSURE_MAILBOX_CAP})");
     let rt = multi_thread_rt();
-    let (tx, handle) = rt.block_on(async {
+    let rec = rt.block_on(async {
         let (tx, mut rx) = mpsc::channel::<WorkMsg>(BACKPRESSURE_MAILBOX_CAP);
-        let h = tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut acc = 0u64;
             while let Some(msg) = rx.recv().await {
                 match msg {
@@ -642,42 +690,45 @@ fn bench_backpressure() -> Vec<BenchRecord> {
                 }
             }
         });
-        (tx, h)
-    });
 
-    let mut expected_step = 0u64;
-    for i in 0..BACKPRESSURE_MSGS {
-        expected_step ^= cpu_work_unit(i, BACKPRESSURE_WORK_ITERS);
-    }
-    let mut cumulative = 0u64;
+        let mut expected_step = 0u64;
+        for i in 0..BACKPRESSURE_MSGS {
+            expected_step ^= cpu_work_unit(i, BACKPRESSURE_WORK_ITERS);
+        }
+        let mut cumulative = 0u64;
 
-    let rec = measure_sync(
-        GroupId::Backpressure,
-        "backpressure_cap64_slow_consumer_20k",
-        "raw-tokio",
-        &mb_label,
-        MULTICORE_WORKERS,
-        BACKPRESSURE_MSGS,
-        "msg/s",
-        MeasureConfig::HEAVY,
-        Some(String::from("bare mpsc::Sender::send().await floor")),
-        || {
-            cumulative ^= expected_step;
-            rt.block_on(async {
-                for i in 0..BACKPRESSURE_MSGS {
-                    tx.send(WorkMsg::Item(black_box(i))).await.unwrap();
+        let rec = measure_async(
+            GroupId::Backpressure,
+            "backpressure_cap64_slow_consumer_20k",
+            "raw-tokio",
+            &mb_label,
+            MULTICORE_WORKERS,
+            BACKPRESSURE_MSGS,
+            "msg/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("bare mpsc::Sender::send().await floor")),
+            || {
+                cumulative ^= expected_step;
+                let expected = cumulative;
+                let t = tx.clone();
+                async move {
+                    for i in 0..BACKPRESSURE_MSGS {
+                        t.send(WorkMsg::Item(black_box(i))).await.unwrap();
+                    }
+                    let (rtx, rrx) = oneshot::channel();
+                    t.send(WorkMsg::Read(rtx)).await.unwrap();
+                    let got = rrx.await.unwrap();
+                    assert_eq!(got, expected);
+                    got
                 }
-                let (rtx, rrx) = oneshot::channel();
-                tx.send(WorkMsg::Read(rtx)).await.unwrap();
-                let got = rrx.await.unwrap();
-                assert_eq!(got, cumulative);
-                got
-            })
-        },
-    );
+            },
+        )
+        .await;
 
-    drop(tx);
-    rt.block_on(handle).unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        rec
+    });
     vec![rec]
 }
 
@@ -695,7 +746,7 @@ fn bench_tail_latency() -> Vec<BenchRecord> {
 fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord {
     let mb_label = format!("bounded({MULTICORE_MAILBOX_CAP})");
     let rt = multi_thread_rt();
-    let (entities, handles) = spawn_accounts(&rt, 1);
+    let (entities, handles) = rt.block_on(async { spawn_accounts_in_rt(1) });
 
     let warmup_per_task = TAIL_WARMUP_ASKS / TAIL_CONCURRENCY;
     let measured_per_task = TAIL_MEASURED_ASKS / TAIL_CONCURRENCY;
@@ -796,6 +847,14 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         Some(String::from("Tokio multi_thread(4), 64 concurrent asks across 1k entities"))
     };
 
+    let final_checksum = checksum.load(Ordering::Relaxed);
+    if !mixed_interference {
+        assert_eq!(
+            final_checksum, total_measured,
+            "raw-tokio {bench_name} checksum mismatch"
+        );
+    }
+
     summarize_histogram(
         GroupId::TailLatency,
         bench_name,
@@ -805,7 +864,7 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         total_measured,
         wall_elapsed,
         &merged,
-        checksum.load(Ordering::Relaxed),
+        final_checksum,
         note,
     )
 }

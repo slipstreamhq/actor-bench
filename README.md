@@ -15,8 +15,8 @@ Process-isolated cross-runtime Rust actor benchmark suite with hardware-grouped 
 
 ## Methodology
 
-- **Process isolation:** The orchestrator runs each `(group, engine)` pair sequentially in a fresh child process so runtimes never share thread pools, allocators, or scheduler state.
-- **Equal core budget:** Group A runs on 1 core/thread. Groups B, C, D, and E pin every contender to 4 worker threads/shards.
+- **Process isolation and rotated order:** The orchestrator runs each `(group, engine)` pair sequentially in a fresh child process so runtimes never share thread pools, allocators, or scheduler state, rotating which engine goes first across groups to prevent systematic thermal drift.
+- **Equal core budget and out-of-the-box defaults:** Group A runs on 1 core/thread. Groups B, C, D, and E pin every contender to 4 worker threads/shards (plus 1 idle/driver main thread). All engines run with tracing disabled and out-of-the-box mailbox batching defaults. Thread-per-core entity placement uses identical FNV-1a `HashPartitioner` mapping across `glommio-actors`, `actors-tokio`, and `actix`.
 - **Deterministic workloads and checksums:** Every engine executes the exact same pre-generated operation sequence and asserts the exact expected total balance/sum after every run so dropped or skipped work fails loudly.
 - **Hardware-grouped records:** Saved runs are written to `results/<hardware-slug>/<YYYY-MM-DD>-<label>.{json,md}` along with `LATEST.md`, capturing CPU model, physical/logical cores, Linux kernel, `rustc` version, filesystem types, and exact crate versions/git commits from `Cargo.lock`.
 
