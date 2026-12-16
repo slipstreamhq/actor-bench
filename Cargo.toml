@@ -1,0 +1,29 @@
+[package]
+name = "actor-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0 OR MIT"
+description = "Process-isolated cross-runtime Rust actor benchmark suite with hardware-grouped historical records."
+publish = false
+
+[dependencies]
+actor-core = { version = "0.2.1", features = ["std"] }
+actors-tokio = { path = "../actors-tokio", features = ["stream"] }
+glommio-actors = { path = "../glommio-actors/glommio-actors", features = ["stream"] }
+glommio = { git = "https://github.com/glommio/glommio", branch = "main" }
+
+actix = "0.13.6"
+kameo = "0.22.2"
+ractor = "0.16.6"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+clap = { version = "4", features = ["derive"] }
+hdrhistogram = "7.6.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
