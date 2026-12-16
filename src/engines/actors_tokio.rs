@@ -9,9 +9,9 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use actors_tokio::prelude::*;
@@ -861,18 +861,31 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
     let total_measured = (measured_per_task * TAIL_CONCURRENCY) as u64;
 
     let warmup_done = Arc::new(AtomicUsize::new(0));
-    let go_flag = Arc::new(AtomicBool::new(false));
+    let (warm_tx, warm_rx) = tokio::sync::oneshot::channel::<()>();
+    let warm_tx = Arc::new(std::sync::Mutex::new(Some(warm_tx)));
+    let mut go_txs = Vec::with_capacity(TAIL_CONCURRENCY);
+    let mut go_rxs_by_shard: Vec<Vec<tokio::sync::oneshot::Receiver<()>>> =
+        (0..MULTICORE_WORKERS)
+            .map(|_| Vec::with_capacity(tasks_per_shard))
+            .collect();
+    for shard_rxs in &mut go_rxs_by_shard {
+        for _ in 0..tasks_per_shard {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            go_txs.push(tx);
+            shard_rxs.push(rx);
+        }
+    }
     let all_hists: Arc<std::sync::Mutex<Vec<Histogram<u64>>>> =
         Arc::new(std::sync::Mutex::new(Vec::with_capacity(TAIL_CONCURRENCY)));
     let checksum = Arc::new(AtomicU64::new(0));
 
     let mut done_rxs = Vec::with_capacity(MULTICORE_WORKERS);
-    for shard_idx in 0..MULTICORE_WORKERS {
+    for (shard_idx, shard_go_rxs) in go_rxs_by_shard.into_iter().enumerate() {
         let (done_tx, done_rx) = ReplyTo::<()>::channel();
         done_rxs.push(done_rx);
         let region_s = region.clone();
         let wdone = Arc::clone(&warmup_done);
-        let go = Arc::clone(&go_flag);
+        let wtx = Arc::clone(&warm_tx);
         let hists = Arc::clone(&all_hists);
         let csum = Arc::clone(&checksum);
 
@@ -881,11 +894,11 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
                 .exec_on_shard(ShardId(shard_idx as u16), move |_sys| {
                     tokio::task::spawn_local(async move {
                         let mut handles = Vec::with_capacity(tasks_per_shard);
-                        for local_t in 0..tasks_per_shard {
+                        for (local_t, go_rx) in shard_go_rxs.into_iter().enumerate() {
                             let tid = shard_idx * tasks_per_shard + local_t;
                             let reg = region_s.clone();
                             let wd = Arc::clone(&wdone);
-                            let g = Arc::clone(&go);
+                            let wt = Arc::clone(&wtx);
                             let hs = Arc::clone(&hists);
                             let cs = Arc::clone(&csum);
                             handles.push(tokio::task::spawn_local(async move {
@@ -896,10 +909,12 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
                                     let id = rng.next_usize(ENTITY_COUNT);
                                     let _ = reg.ask(id, AccountMsg::Balance).await.unwrap();
                                 }
-                                wd.fetch_add(1, Ordering::Release);
-                                while !g.load(Ordering::Acquire) {
-                                    tokio::time::sleep(Duration::from_micros(50)).await;
+                                if wd.fetch_add(1, Ordering::AcqRel) + 1 == TAIL_CONCURRENCY
+                                    && let Some(tx) = wt.lock().unwrap().take()
+                                {
+                                    let _ = tx.send(());
                                 }
+                                let _ = go_rx.await;
 
                                 let mut hist =
                                     Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
@@ -942,17 +957,17 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         });
     }
 
-    while warmup_done.load(Ordering::Acquire) < TAIL_CONCURRENCY {
-        std::thread::sleep(Duration::from_micros(100));
-    }
-    let wall_start = Instant::now();
-    go_flag.store(true, Ordering::Release);
-    driver.block_on(async {
+    let wall_elapsed = driver.block_on(async {
+        warm_rx.await.unwrap();
+        let wall_start = Instant::now();
+        for tx in go_txs {
+            let _ = tx.send(());
+        }
         for rx in done_rxs {
             rx.await.unwrap();
         }
+        wall_start.elapsed()
     });
-    let wall_elapsed = wall_start.elapsed();
 
     let mut merged =
         Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).expect("merged histogram");

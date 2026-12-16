@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use glommio::{LocalExecutorBuilder, Placement, PoolPlacement};
@@ -861,42 +861,59 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
     let total_measured = (measured_per_task * TAIL_CONCURRENCY) as u64;
 
     let warmup_done = Arc::new(AtomicUsize::new(0));
-    let go_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (warm_tx, warm_rx) = ReplyTo::<()>::channel();
+    let warm_tx = Arc::new(std::sync::Mutex::new(Some(warm_tx)));
+    let mut go_txs = Vec::with_capacity(TAIL_CONCURRENCY);
+    let mut go_rxs_by_shard: Vec<Vec<actor_core::ReplyFuture<()>>> =
+        (0..MULTICORE_WORKERS)
+            .map(|_| Vec::with_capacity(tasks_per_shard))
+            .collect();
+    for shard_rxs in &mut go_rxs_by_shard {
+        for _ in 0..tasks_per_shard {
+            let (tx, rx) = ReplyTo::<()>::channel();
+            go_txs.push(tx);
+            shard_rxs.push(rx);
+        }
+    }
     let all_hists: Arc<std::sync::Mutex<Vec<Histogram<u64>>>> =
         Arc::new(std::sync::Mutex::new(Vec::with_capacity(TAIL_CONCURRENCY)));
     let checksum = Arc::new(AtomicU64::new(0));
 
     let mut done_rxs = Vec::with_capacity(MULTICORE_WORKERS);
-    for shard_idx in 0..MULTICORE_WORKERS {
+    for (shard_idx, shard_go_rxs) in go_rxs_by_shard.into_iter().enumerate() {
         let (done_tx, done_rx) = ReplyTo::<()>::channel();
         done_rxs.push(done_rx);
         let region_s = region.clone();
         let wdone = Arc::clone(&warmup_done);
-        let go = Arc::clone(&go_flag);
+        let wtx = Arc::clone(&warm_tx);
         let hists = Arc::clone(&all_hists);
         let csum = Arc::clone(&checksum);
+        let shard_go_rxs = std::sync::Mutex::new(Some(shard_go_rxs));
 
         driver.run(async {
             let launcher = sharded
                 .spawn_on_shard(ShardId(shard_idx as u16), ActorConfig::default(), move || {
                     let region_c = region_s.clone();
                     let wd_c = Arc::clone(&wdone);
-                    let go_c = Arc::clone(&go);
+                    let wtx_c = Arc::clone(&wtx);
                     let hs_c = Arc::clone(&hists);
                     let cs_c = Arc::clone(&csum);
+                    let rxs_c = shard_go_rxs.lock().unwrap().take().unwrap_or_default();
+                    let mut rxs_opt = Some(rxs_c);
                     FnActor::new(move |done: ReplyTo<()>, _ctx| -> Result<(), Infallible> {
                         let reg_outer = region_c.clone();
                         let wd_outer = Arc::clone(&wd_c);
-                        let go_outer = Arc::clone(&go_c);
+                        let wtx_outer = Arc::clone(&wtx_c);
                         let hs_outer = Arc::clone(&hs_c);
                         let cs_outer = Arc::clone(&cs_c);
+                        let go_rxs = rxs_opt.take().unwrap_or_default();
                         glommio::spawn_local(async move {
                             let mut handles = Vec::with_capacity(tasks_per_shard);
-                            for local_t in 0..tasks_per_shard {
+                            for (local_t, go_rx) in go_rxs.into_iter().enumerate() {
                                 let tid = shard_idx * tasks_per_shard + local_t;
                                 let reg = reg_outer.clone();
                                 let wd = Arc::clone(&wd_outer);
-                                let g = Arc::clone(&go_outer);
+                                let wt = Arc::clone(&wtx_outer);
                                 let hs = Arc::clone(&hs_outer);
                                 let cs = Arc::clone(&cs_outer);
                                 handles.push(glommio::spawn_local(async move {
@@ -907,10 +924,12 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
                                         let id = rng.next_usize(ENTITY_COUNT);
                                         let _ = reg.ask(id, AccountMsg::Balance).await.unwrap();
                                     }
-                                    wd.fetch_add(1, Ordering::Release);
-                                    while !g.load(Ordering::Acquire) {
-                                        glommio::timer::sleep(Duration::from_micros(50)).await;
+                                    if wd.fetch_add(1, Ordering::AcqRel) + 1 == TAIL_CONCURRENCY
+                                        && let Some(tx) = wt.lock().unwrap().take()
+                                    {
+                                        let _ = tx.send(());
                                     }
+                                    let _ = go_rx.await;
 
                                     let mut hist =
                                         Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
@@ -957,18 +976,18 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
         });
     }
 
-    // Wait for all 64 clients to complete warmup, then release the barrier.
-    while warmup_done.load(Ordering::Acquire) < TAIL_CONCURRENCY {
-        std::thread::sleep(Duration::from_micros(100));
-    }
-    let wall_start = Instant::now();
-    go_flag.store(true, Ordering::Release);
-    driver.run(async {
+    // Wait for all 64 clients to complete warmup, then release the barrier simultaneously.
+    let wall_elapsed = driver.run(async {
+        warm_rx.await.unwrap();
+        let wall_start = Instant::now();
+        for tx in go_txs {
+            let _ = tx.send(());
+        }
         for rx in done_rxs {
             rx.await.unwrap();
         }
+        wall_start.elapsed()
     });
-    let wall_elapsed = wall_start.elapsed();
 
     let mut merged =
         Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).expect("merged histogram");

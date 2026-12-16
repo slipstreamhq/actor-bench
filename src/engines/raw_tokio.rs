@@ -4,9 +4,9 @@ use std::{
     hint::black_box,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use hdrhistogram::Histogram;
@@ -596,7 +596,9 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
     let total_measured = (measured_per_task * TAIL_CONCURRENCY) as u64;
 
     let warmup_done = Arc::new(AtomicUsize::new(0));
-    let go_flag = Arc::new(AtomicBool::new(false));
+    let (warm_tx, warm_rx) = oneshot::channel::<()>();
+    let warm_tx = Arc::new(std::sync::Mutex::new(Some(warm_tx)));
+    let mut go_txs = Vec::with_capacity(TAIL_CONCURRENCY);
     let all_hists: Arc<std::sync::Mutex<Vec<Histogram<u64>>>> =
         Arc::new(std::sync::Mutex::new(Vec::with_capacity(TAIL_CONCURRENCY)));
     let checksum = Arc::new(AtomicU64::new(0));
@@ -604,9 +606,11 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
     let (wall_elapsed, merged) = rt.block_on(async {
         let mut tasks = Vec::with_capacity(TAIL_CONCURRENCY);
         for tid in 0..TAIL_CONCURRENCY {
+            let (go_tx, go_rx) = oneshot::channel::<()>();
+            go_txs.push(go_tx);
             let ents = Arc::clone(&entities);
             let wd = Arc::clone(&warmup_done);
-            let go = Arc::clone(&go_flag);
+            let wt = Arc::clone(&warm_tx);
             let hs = Arc::clone(&all_hists);
             let cs = Arc::clone(&checksum);
             tasks.push(tokio::spawn(async move {
@@ -618,10 +622,12 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
                     ents[id].send(AccountMsg::Balance(rtx)).await.unwrap();
                     let _ = rrx.await.unwrap();
                 }
-                wd.fetch_add(1, Ordering::Release);
-                while !go.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_micros(50)).await;
+                if wd.fetch_add(1, Ordering::AcqRel) + 1 == TAIL_CONCURRENCY
+                    && let Some(wtx) = wt.lock().unwrap().take()
+                {
+                    let _ = wtx.send(());
                 }
+                let _ = go_rx.await;
 
                 let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
                     .expect("create hdrhistogram");
@@ -653,11 +659,11 @@ fn run_tail_workload(bench_name: &str, mixed_interference: bool) -> BenchRecord 
             }));
         }
 
-        while warmup_done.load(Ordering::Acquire) < TAIL_CONCURRENCY {
-            tokio::time::sleep(Duration::from_micros(100)).await;
-        }
+        warm_rx.await.unwrap();
         let wall_start = Instant::now();
-        go_flag.store(true, Ordering::Release);
+        for tx in go_txs {
+            let _ = tx.send(());
+        }
         for t in tasks {
             t.await.unwrap();
         }

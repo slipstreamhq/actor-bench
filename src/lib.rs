@@ -63,7 +63,7 @@ pub const BACKPRESSURE_WORK_ITERS: u32 = 160;
 
 /// Concurrency level and measured asks in Group E (`tail_latency`).
 pub const TAIL_CONCURRENCY: usize = 64;
-pub const TAIL_WARMUP_ASKS: usize = 10_000;
+pub const TAIL_WARMUP_ASKS: usize = 500_000;
 pub const TAIL_MEASURED_ASKS: usize = 100_000;
 
 /// CPU work iterations for the 1% heavy entities in `tail_mixed_interference_c64_100k` (~20 us).
@@ -715,14 +715,20 @@ pub fn render_comparison(base: &RunReport, target: &RunReport) -> String {
             continue;
         }
         let pct = ((r.throughput_per_sec - b.throughput_per_sec) / b.throughput_per_sec) * 100.0;
-        let base_lat = b
-            .p99_ns
-            .map(|v| format!("p99 {}", fmt_ns(v as f64)))
-            .unwrap_or_else(|| fmt_ns(b.ns_per_op));
-        let new_lat = r
-            .p99_ns
-            .map(|v| format!("p99 {}", fmt_ns(v as f64)))
-            .unwrap_or_else(|| fmt_ns(r.ns_per_op));
+        let base_lat = match (b.p99_ns, b.p999_ns) {
+            (Some(p99), Some(p999)) => {
+                format!("p99 {} / p99.9 {}", fmt_ns(p99 as f64), fmt_ns(p999 as f64))
+            }
+            (Some(p99), None) => format!("p99 {}", fmt_ns(p99 as f64)),
+            _ => fmt_ns(b.ns_per_op),
+        };
+        let new_lat = match (r.p99_ns, r.p999_ns) {
+            (Some(p99), Some(p999)) => {
+                format!("p99 {} / p99.9 {}", fmt_ns(p99 as f64), fmt_ns(p999 as f64))
+            }
+            (Some(p99), None) => format!("p99 {}", fmt_ns(p99 as f64)),
+            _ => fmt_ns(r.ns_per_op),
+        };
         out.push_str(&format!(
             "| `{}` | `{}` | `{}` | {} | {} | {:+.1}% | {} | {} |\n",
             r.group,
