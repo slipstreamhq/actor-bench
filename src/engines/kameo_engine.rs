@@ -18,7 +18,8 @@ use crate::{
     BACKPRESSURE_MAILBOX_CAP, BACKPRESSURE_MSGS, BACKPRESSURE_WORK_ITERS, BURST_MSGS,
     BenchRecord, DeterministicRng, ENTITY_COUNT, ENTITY_OPS_PER_WORKER, EntityOp,
     FANIN_MSGS_PER_PRODUCER, GroupId, LOCAL_MAILBOX_CAP, MULTICORE_MAILBOX_CAP, MULTICORE_WORKERS,
-    MeasureConfig, RING_ACTORS, RING_HOPS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
+    MeasureConfig, RING_ACTORS, RING_HOPS, RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_MAILBOX_CAP,
+    RING_MULTI_TOKENS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
     TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS, TAIL_WARMUP_ASKS, burst_expected_sum,
     cpu_work_unit, generate_entity_schedule, measure_sync, summarize_histogram,
 };
@@ -86,7 +87,7 @@ impl Message<RingToken> for RingActor {
     type Reply = ();
     async fn handle(&mut self, msg: RingToken, _ctx: &mut Context<Self, Self::Reply>) {
         if msg.remaining == 0 {
-            let _ = msg.done.send(RING_HOPS);
+            let _ = msg.done.send(1);
         } else if let Some(next) = &self.next {
             next.tell(RingToken {
                 remaining: msg.remaining - 1,
@@ -420,7 +421,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
         });
     }
 
-    // 4. ring_100_actors_10k_hops
+    // 4. ring_100_actors_10k_hops (1 token)
     {
         let nodes = rt.block_on(async {
             let mut nodes = Vec::with_capacity(RING_ACTORS);
@@ -448,7 +449,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
             RING_HOPS,
             "hops/s",
             MeasureConfig::HEAVY,
-            None,
+            Some(String::from("1 token, Tokio multi_thread(4)")),
             || {
                 rt.block_on(async {
                     let (tx, rx) = oneshot::channel();
@@ -460,9 +461,99 @@ fn bench_multicore() -> Vec<BenchRecord> {
                         .send()
                         .await
                         .unwrap();
-                    let done = rx.await.unwrap();
-                    assert_eq!(done, RING_HOPS);
-                    done
+                    assert_eq!(rx.await.unwrap(), 1);
+                    RING_HOPS
+                })
+            },
+        ));
+        records.push(measure_sync(
+            GroupId::Multicore,
+            "ring_100_actors_10k_hops_contiguous",
+            "kameo",
+            "bounded(64)",
+            MULTICORE_WORKERS,
+            RING_HOPS,
+            "hops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("1 token, Tokio multi_thread(4) (unpinned)")),
+            || {
+                rt.block_on(async {
+                    let (tx, rx) = oneshot::channel();
+                    nodes[0]
+                        .tell(RingToken {
+                            remaining: RING_HOPS,
+                            done: tx,
+                        })
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(rx.await.unwrap(), 1);
+                    RING_HOPS
+                })
+            },
+        ));
+        rt.block_on(async {
+            for n in &nodes {
+                let _ = n.stop_gracefully().await;
+            }
+            for n in nodes {
+                n.wait_for_shutdown().await;
+            }
+        });
+    }
+
+    // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops)
+    {
+        let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+        let nodes = rt.block_on(async {
+            let mut nodes = Vec::with_capacity(RING_ACTORS);
+            for _ in 0..RING_ACTORS {
+                nodes.push(RingActor::spawn_with_mailbox(
+                    RingActor { next: None },
+                    mailbox::bounded(RING_MULTI_MAILBOX_CAP),
+                ));
+            }
+            for i in 0..RING_ACTORS {
+                nodes[i]
+                    .ask(SetNext(nodes[(i + 1) % RING_ACTORS].clone()))
+                    .send()
+                    .await
+                    .unwrap();
+            }
+            nodes
+        });
+        records.push(measure_sync(
+            GroupId::Multicore,
+            "ring_100_actors_64_tokens",
+            "kameo",
+            &format!("bounded({RING_MULTI_MAILBOX_CAP})"),
+            MULTICORE_WORKERS,
+            total_hops,
+            "hops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("64 concurrent tokens x 1k hops, multi_thread(4)")),
+            || {
+                rt.block_on(async {
+                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                    for t in 0..RING_MULTI_TOKENS {
+                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                        let (tx, rx) = oneshot::channel();
+                        nodes[start]
+                            .tell(RingToken {
+                                remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                done: tx,
+                            })
+                            .send()
+                            .await
+                            .unwrap();
+                        rxs.push(rx);
+                    }
+                    let mut completed = 0u64;
+                    for rx in rxs {
+                        completed += rx.await.unwrap();
+                    }
+                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                    total_hops
                 })
             },
         ));

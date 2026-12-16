@@ -23,7 +23,7 @@ Process-isolated cross-runtime Rust actor benchmark suite with hardware-grouped 
 ## Workload Groups
 
 1. `local` (1 core): `local_tell_burst_10k`, `local_ask_ping_pong`, `local_spawn_teardown_1k`
-2. `multicore` (4 cores): `xcore_ask_rtt`, `xcore_burst_10k`, `fanin_4to1_40k`, `ring_100_actors_10k_hops`
+2. `multicore` (4 cores): `xcore_ask_rtt`, `xcore_burst_10k`, `fanin_4to1_40k`, `ring_100_actors_10k_hops` (1 token, interleaved `i % 4`), `ring_100_actors_10k_hops_contiguous` (1 token, contiguous 25/shard), `ring_100_actors_64_tokens` (64 concurrent tokens x 1k hops, interleaved `i % 4`)
 3. `entities` (4 cores, 1,000 stateful entities): `entities_1k_uniform_40k`, `entities_1k_skewed_40k` (80% traffic to 20 hot keys)
 4. `backpressure` (4 cores, cap=64): `backpressure_cap64_slow_consumer_20k`
 5. `tail-latency` (4 cores, `hdrhistogram`, 64 concurrent asks, 100k measured): `tail_uniform_c64_100k`, `tail_mixed_interference_c64_100k` (99% fast entities + 1% 20us heavy entities)

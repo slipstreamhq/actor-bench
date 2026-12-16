@@ -45,9 +45,15 @@ pub const SPAWN_TEARDOWN_ACTORS: usize = 1_000;
 /// Messages sent per producer in `fanin_4to1_40k` (4 producers * 10,000 = 40,000).
 pub const FANIN_MSGS_PER_PRODUCER: u64 = 10_000;
 
-/// Ring size and total token hops in `ring_100_actors_10k_hops`.
+/// Ring size and total token hops in single-token ring workloads.
 pub const RING_ACTORS: usize = 100;
 pub const RING_HOPS: u64 = 10_000;
+
+/// Multi-token ring parameters (`64` concurrent tokens * `1,000` hops = `64,000` hops/round).
+/// Mailbox capacity (`128`) exceeds token count (`64`) so circular backpressure cannot deadlock.
+pub const RING_MULTI_TOKENS: usize = 64;
+pub const RING_MULTI_HOPS_PER_TOKEN: u64 = 1_000;
+pub const RING_MULTI_MAILBOX_CAP: usize = 128;
 
 /// Number of stateful account/wallet entities in Groups C and E.
 pub const ENTITY_COUNT: usize = 1_000;

@@ -18,6 +18,7 @@ use crate::{
     BACKPRESSURE_MAILBOX_CAP, BURST_MSGS, BenchRecord, DeterministicRng, ENTITY_COUNT,
     ENTITY_OPS_PER_WORKER, EntityOp, FANIN_MSGS_PER_PRODUCER, GroupId, LOCAL_MAILBOX_CAP,
     MULTICORE_MAILBOX_CAP, MULTICORE_WORKERS, MeasureConfig, RING_ACTORS, RING_HOPS,
+    RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_MAILBOX_CAP, RING_MULTI_TOKENS,
     SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY, TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS,
     TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit, generate_entity_schedule, measure_sync,
     summarize_histogram,
@@ -102,12 +103,13 @@ impl Message for RingToken {
 
 struct RingActor {
     next: Option<Addr<RingActor>>,
+    cap: usize,
 }
 
 impl Actor for RingActor {
     type Context = Context<Self>;
     fn started(&mut self, ctx: &mut Self::Context) {
-        ctx.set_mailbox_capacity(64);
+        ctx.set_mailbox_capacity(self.cap);
     }
 }
 
@@ -118,12 +120,19 @@ impl Handler<SetNext> for RingActor {
     }
 }
 
+impl Handler<StopSelf> for RingActor {
+    type Result = ();
+    fn handle(&mut self, _msg: StopSelf, ctx: &mut Self::Context) {
+        ctx.stop();
+    }
+}
+
 impl Handler<RingToken> for RingActor {
     type Result = ();
     fn handle(&mut self, mut msg: RingToken, _ctx: &mut Self::Context) {
         if msg.remaining == 0 {
             if let Some(tx) = msg.done.take() {
-                let _ = tx.send(RING_HOPS);
+                let _ = tx.send(1);
             }
         } else if let Some(next) = &self.next {
             next.do_send(RingToken {
@@ -560,12 +569,13 @@ fn bench_multicore() -> Vec<BenchRecord> {
             ));
         }
 
-        // 4. ring_100_actors_10k_hops
+        // 4. ring_100_actors_10k_hops (1 token, interleaved i % 4)
         {
             let mut nodes = Vec::with_capacity(RING_ACTORS);
             for i in 0..RING_ACTORS {
                 let addr = spawn_on_arbiter(&arbiters[i % MULTICORE_WORKERS], || RingActor {
                     next: None,
+                    cap: 64,
                 })
                 .await;
                 nodes.push(addr);
@@ -583,7 +593,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     remaining: RING_HOPS,
                     done: Some(tx),
                 });
-                assert_eq!(rx.await.unwrap(), RING_HOPS);
+                assert_eq!(rx.await.unwrap(), 1);
             }
             let mut samples = Vec::new();
             let total_start = Instant::now();
@@ -597,9 +607,11 @@ fn bench_multicore() -> Vec<BenchRecord> {
                     remaining: RING_HOPS,
                     done: Some(tx),
                 });
-                let done = rx.await.unwrap();
+                assert_eq!(rx.await.unwrap(), 1);
                 samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
-                assert_eq!(done, RING_HOPS);
+            }
+            for n in &nodes {
+                n.do_send(StopSelf);
             }
             records.push(crate::summarize_samples(
                 GroupId::Multicore,
@@ -611,7 +623,136 @@ fn bench_multicore() -> Vec<BenchRecord> {
                 "hops/s",
                 &mut samples,
                 RING_HOPS,
-                None,
+                Some(String::from("1 token, interleaved i%4 (100% cross-shard)")),
+            ));
+        }
+
+        // 5. ring_100_actors_10k_hops_contiguous (1 token, contiguous 25/Arbiter)
+        {
+            let mut nodes = Vec::with_capacity(RING_ACTORS);
+            for i in 0..RING_ACTORS {
+                let arb_idx = (i * MULTICORE_WORKERS) / RING_ACTORS;
+                let addr = spawn_on_arbiter(&arbiters[arb_idx], || RingActor {
+                    next: None,
+                    cap: 64,
+                })
+                .await;
+                nodes.push(addr);
+            }
+            for i in 0..RING_ACTORS {
+                nodes[i]
+                    .send(SetNext(nodes[(i + 1) % RING_ACTORS].clone()))
+                    .await
+                    .unwrap();
+            }
+            let cfg = MeasureConfig::HEAVY;
+            for _ in 0..cfg.warmup_rounds {
+                let (tx, rx) = oneshot::channel();
+                nodes[0].do_send(RingToken {
+                    remaining: RING_HOPS,
+                    done: Some(tx),
+                });
+                assert_eq!(rx.await.unwrap(), 1);
+            }
+            let mut samples = Vec::new();
+            let total_start = Instant::now();
+            while samples.len() < cfg.max_rounds
+                && (samples.len() < cfg.min_rounds
+                    || total_start.elapsed() < cfg.min_total_duration)
+            {
+                let t0 = Instant::now();
+                let (tx, rx) = oneshot::channel();
+                nodes[0].do_send(RingToken {
+                    remaining: RING_HOPS,
+                    done: Some(tx),
+                });
+                assert_eq!(rx.await.unwrap(), 1);
+                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
+            }
+            for n in &nodes {
+                n.do_send(StopSelf);
+            }
+            records.push(crate::summarize_samples(
+                GroupId::Multicore,
+                "ring_100_actors_10k_hops_contiguous",
+                "actix",
+                "cap(64) / do_send",
+                MULTICORE_WORKERS,
+                RING_HOPS,
+                "hops/s",
+                &mut samples,
+                RING_HOPS,
+                Some(String::from("1 token, contiguous 25/shard (96% same-shard)")),
+            ));
+        }
+
+        // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops, interleaved i % 4)
+        {
+            let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+            let mut nodes = Vec::with_capacity(RING_ACTORS);
+            for i in 0..RING_ACTORS {
+                let addr = spawn_on_arbiter(&arbiters[i % MULTICORE_WORKERS], || RingActor {
+                    next: None,
+                    cap: RING_MULTI_MAILBOX_CAP,
+                })
+                .await;
+                nodes.push(addr);
+            }
+            for i in 0..RING_ACTORS {
+                nodes[i]
+                    .send(SetNext(nodes[(i + 1) % RING_ACTORS].clone()))
+                    .await
+                    .unwrap();
+            }
+            let cfg = MeasureConfig::HEAVY;
+            let run_one = || {
+                let nodes_ref = &nodes;
+                async move {
+                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                    for t in 0..RING_MULTI_TOKENS {
+                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                        let (tx, rx) = oneshot::channel();
+                        nodes_ref[start].do_send(RingToken {
+                            remaining: RING_MULTI_HOPS_PER_TOKEN,
+                            done: Some(tx),
+                        });
+                        rxs.push(rx);
+                    }
+                    let mut completed = 0u64;
+                    for rx in rxs {
+                        completed += rx.await.unwrap();
+                    }
+                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                    total_hops
+                }
+            };
+            for _ in 0..cfg.warmup_rounds {
+                let _ = run_one().await;
+            }
+            let mut samples = Vec::new();
+            let total_start = Instant::now();
+            while samples.len() < cfg.max_rounds
+                && (samples.len() < cfg.min_rounds
+                    || total_start.elapsed() < cfg.min_total_duration)
+            {
+                let t0 = Instant::now();
+                let _ = run_one().await;
+                samples.push((t0.elapsed().as_nanos() as f64).max(1.0));
+            }
+            for n in &nodes {
+                n.do_send(StopSelf);
+            }
+            records.push(crate::summarize_samples(
+                GroupId::Multicore,
+                "ring_100_actors_64_tokens",
+                "actix",
+                &format!("cap({RING_MULTI_MAILBOX_CAP}) / do_send"),
+                MULTICORE_WORKERS,
+                total_hops,
+                "hops/s",
+                &mut samples,
+                total_hops,
+                Some(String::from("64 concurrent tokens x 1k hops, interleaved i%4")),
             ));
         }
 

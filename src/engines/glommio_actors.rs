@@ -22,7 +22,8 @@ use crate::{
     BACKPRESSURE_MAILBOX_CAP, BACKPRESSURE_MSGS, BACKPRESSURE_WORK_ITERS, BURST_MSGS,
     BenchRecord, DeterministicRng, ENTITY_COUNT, ENTITY_OPS_PER_WORKER, EntityOp,
     FANIN_MSGS_PER_PRODUCER, GroupId, LOCAL_MAILBOX_CAP, MULTICORE_MAILBOX_CAP, MULTICORE_WORKERS,
-    MeasureConfig, RING_ACTORS, RING_HOPS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
+    MeasureConfig, RING_ACTORS, RING_HOPS, RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_MAILBOX_CAP,
+    RING_MULTI_TOKENS, SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY,
     TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS, TAIL_WARMUP_ASKS, WAL_ENTITIES_32, WAL_ENTITIES_64,
     WAL_RECOVERY_FRAMES, burst_expected_sum, cpu_work_unit, generate_entity_schedule,
     measure_sync, summarize_histogram,
@@ -142,7 +143,7 @@ impl Actor for RingNode {
             RingMsg::SetNext(n) => self.next = Some(n),
             RingMsg::Token { remaining, done } => {
                 if remaining == 0 {
-                    let _ = done.send(RING_HOPS);
+                    let _ = done.send(1);
                 } else if let Some(next) = &self.next {
                     next.tell(RingMsg::Token {
                         remaining: remaining - 1,
@@ -567,7 +568,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
         let _ = target.stop();
     }
 
-    // 4. ring_100_actors_10k_hops
+    // 4. ring_100_actors_10k_hops (1 token, interleaved i % 4)
     {
         let nodes = driver.run(async {
             let cfg = ActorConfig::default()
@@ -596,7 +597,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
             RING_HOPS,
             "hops/s",
             MeasureConfig::HEAVY,
-            None,
+            Some(String::from("1 token, interleaved i%4 (100% cross-shard)")),
             || {
                 driver.run(async {
                     let (tx, rx) = ReplyTo::channel();
@@ -607,9 +608,118 @@ fn bench_multicore() -> Vec<BenchRecord> {
                         })
                         .await
                         .unwrap();
-                    let done = rx.await.unwrap();
-                    assert_eq!(done, RING_HOPS);
-                    done
+                    assert_eq!(rx.await.unwrap(), 1);
+                    RING_HOPS
+                })
+            },
+        ));
+        for n in nodes {
+            let _ = n.stop();
+        }
+    }
+
+    // 5. ring_100_actors_10k_hops_contiguous (1 token, contiguous 25/shard, 96% same-shard)
+    {
+        let nodes = driver.run(async {
+            let cfg = ActorConfig::default()
+                .with_mailbox(MailboxConfig::bounded(64).with_batch_size(16));
+            let mut nodes = Vec::with_capacity(RING_ACTORS);
+            for i in 0..RING_ACTORS {
+                let shard = ShardId(((i * MULTICORE_WORKERS) / RING_ACTORS) as u16);
+                let node = sharded
+                    .spawn_on_shard(shard, cfg, || RingNode { next: None })
+                    .await
+                    .unwrap();
+                nodes.push(node);
+            }
+            for i in 0..RING_ACTORS {
+                let next = nodes[(i + 1) % RING_ACTORS].clone();
+                nodes[i].tell(RingMsg::SetNext(next)).await.unwrap();
+            }
+            nodes
+        });
+        records.push(measure_sync(
+            GroupId::Multicore,
+            "ring_100_actors_10k_hops_contiguous",
+            "glommio-actors",
+            "bounded(64)",
+            MULTICORE_WORKERS,
+            RING_HOPS,
+            "hops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("1 token, contiguous 25/shard (96% same-shard)")),
+            || {
+                driver.run(async {
+                    let (tx, rx) = ReplyTo::channel();
+                    nodes[0]
+                        .tell(RingMsg::Token {
+                            remaining: RING_HOPS,
+                            done: tx,
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(rx.await.unwrap(), 1);
+                    RING_HOPS
+                })
+            },
+        ));
+        for n in nodes {
+            let _ = n.stop();
+        }
+    }
+
+    // 6. ring_100_actors_64_tokens (64 concurrent tokens x 1k hops, interleaved i % 4)
+    {
+        let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+        let nodes = driver.run(async {
+            let cfg = ActorConfig::default()
+                .with_mailbox(MailboxConfig::bounded(RING_MULTI_MAILBOX_CAP).with_batch_size(32));
+            let mut nodes = Vec::with_capacity(RING_ACTORS);
+            for i in 0..RING_ACTORS {
+                let shard = ShardId((i % MULTICORE_WORKERS) as u16);
+                let node = sharded
+                    .spawn_on_shard(shard, cfg, || RingNode { next: None })
+                    .await
+                    .unwrap();
+                nodes.push(node);
+            }
+            for i in 0..RING_ACTORS {
+                let next = nodes[(i + 1) % RING_ACTORS].clone();
+                nodes[i].tell(RingMsg::SetNext(next)).await.unwrap();
+            }
+            nodes
+        });
+        records.push(measure_sync(
+            GroupId::Multicore,
+            "ring_100_actors_64_tokens",
+            "glommio-actors",
+            &format!("bounded({RING_MULTI_MAILBOX_CAP})"),
+            MULTICORE_WORKERS,
+            total_hops,
+            "hops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("64 concurrent tokens x 1k hops, interleaved i%4")),
+            || {
+                driver.run(async {
+                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                    for t in 0..RING_MULTI_TOKENS {
+                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                        let (tx, rx) = ReplyTo::channel();
+                        nodes[start]
+                            .tell(RingMsg::Token {
+                                remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                done: tx,
+                            })
+                            .await
+                            .unwrap();
+                        rxs.push(rx);
+                    }
+                    let mut completed = 0u64;
+                    for rx in rxs {
+                        completed += rx.await.unwrap();
+                    }
+                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                    total_hops
                 })
             },
         ));

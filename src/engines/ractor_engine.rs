@@ -17,6 +17,7 @@ use tokio::{runtime::Builder, sync::oneshot};
 use crate::{
     BURST_MSGS, BenchRecord, DeterministicRng, ENTITY_COUNT, ENTITY_OPS_PER_WORKER, EntityOp,
     FANIN_MSGS_PER_PRODUCER, GroupId, MULTICORE_WORKERS, MeasureConfig, RING_ACTORS, RING_HOPS,
+    RING_MULTI_HOPS_PER_TOKEN, RING_MULTI_TOKENS,
     SPAWN_TEARDOWN_ACTORS, TAIL_CONCURRENCY, TAIL_HEAVY_WORK_ITERS, TAIL_MEASURED_ASKS,
     TAIL_WARMUP_ASKS, burst_expected_sum, cpu_work_unit, generate_entity_schedule, measure_sync,
     summarize_histogram,
@@ -110,7 +111,7 @@ impl Actor for RingActor {
             RingMsg::SetNext(n) => *next = Some(n),
             RingMsg::Token { remaining, done } => {
                 if remaining == 0 {
-                    let _ = done.send(RING_HOPS);
+                    let _ = done.send(1);
                 } else if let Some(n) = next.as_ref() {
                     n.cast(RingMsg::Token {
                         remaining: remaining - 1,
@@ -430,7 +431,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
         });
     }
 
-    // 4. ring_100_actors_10k_hops
+    // 4-6. ring_100_actors_10k_hops, ring_100_actors_10k_hops_contiguous, ring_100_actors_64_tokens
     {
         let (nodes, handles) = rt.block_on(async {
             let mut nodes = Vec::with_capacity(RING_ACTORS);
@@ -456,7 +457,7 @@ fn bench_multicore() -> Vec<BenchRecord> {
             RING_HOPS,
             "hops/s",
             MeasureConfig::HEAVY,
-            None,
+            Some(String::from("1 token, Tokio multi_thread(4)")),
             || {
                 rt.block_on(async {
                     let (tx, rx) = oneshot::channel();
@@ -466,9 +467,66 @@ fn bench_multicore() -> Vec<BenchRecord> {
                             done: tx,
                         })
                         .unwrap();
-                    let done = rx.await.unwrap();
-                    assert_eq!(done, RING_HOPS);
-                    done
+                    assert_eq!(rx.await.unwrap(), 1);
+                    RING_HOPS
+                })
+            },
+        ));
+        records.push(measure_sync(
+            GroupId::Multicore,
+            "ring_100_actors_10k_hops_contiguous",
+            "ractor",
+            "unbounded",
+            MULTICORE_WORKERS,
+            RING_HOPS,
+            "hops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("1 token, Tokio multi_thread(4) (unpinned)")),
+            || {
+                rt.block_on(async {
+                    let (tx, rx) = oneshot::channel();
+                    nodes[0]
+                        .cast(RingMsg::Token {
+                            remaining: RING_HOPS,
+                            done: tx,
+                        })
+                        .unwrap();
+                    assert_eq!(rx.await.unwrap(), 1);
+                    RING_HOPS
+                })
+            },
+        ));
+        let total_hops = (RING_MULTI_TOKENS as u64) * RING_MULTI_HOPS_PER_TOKEN;
+        records.push(measure_sync(
+            GroupId::Multicore,
+            "ring_100_actors_64_tokens",
+            "ractor",
+            "unbounded",
+            MULTICORE_WORKERS,
+            total_hops,
+            "hops/s",
+            MeasureConfig::HEAVY,
+            Some(String::from("64 concurrent tokens x 1k hops, multi_thread(4)")),
+            || {
+                rt.block_on(async {
+                    let mut rxs = Vec::with_capacity(RING_MULTI_TOKENS);
+                    for t in 0..RING_MULTI_TOKENS {
+                        let start = (t * RING_ACTORS) / RING_MULTI_TOKENS;
+                        let (tx, rx) = oneshot::channel();
+                        nodes[start]
+                            .cast(RingMsg::Token {
+                                remaining: RING_MULTI_HOPS_PER_TOKEN,
+                                done: tx,
+                            })
+                            .unwrap();
+                        rxs.push(rx);
+                    }
+                    let mut completed = 0u64;
+                    for rx in rxs {
+                        completed += rx.await.unwrap();
+                    }
+                    assert_eq!(completed, RING_MULTI_TOKENS as u64);
+                    total_hops
                 })
             },
         ));
