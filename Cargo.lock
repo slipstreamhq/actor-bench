@@ -79,9 +79,8 @@ dependencies = [
 
 [[package]]
 name = "actor-core"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad34e7af9a6ba577ae10b8a4733efaa15c003d0147af1d3c2f8c155f6fde0c02"
+version = "0.3.0"
+source = "git+https://github.com/slipstreamhq/actor-core?rev=c43bf9e#c43bf9eedb457e2e796f30d5fca99cef0a7db0e3"
 dependencies = [
  "crdt-core",
  "credit-flow",
@@ -89,6 +88,7 @@ dependencies = [
  "loom",
  "raft-fsm",
  "reliable-delivery",
+ "spin",
  "swim-gossip",
  "tablet-topology",
 ]
