@@ -79,9 +79,10 @@ dependencies = [
 
 [[package]]
 name = "actor-core"
-version = "0.3.0"
-source = "git+https://github.com/slipstreamhq/actor-core?rev=c43bf9e#c43bf9eedb457e2e796f30d5fca99cef0a7db0e3"
+version = "0.4.0"
+source = "git+https://github.com/slipstreamhq/actor-core?rev=65daa83#65daa8326ff674019691774cc8fd203b90ef5c0e"
 dependencies = [
+ "cluster-core",
  "crdt-core",
  "credit-flow",
  "journal-core",
@@ -353,6 +354,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cluster-core"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=c13511d#c13511dce329f2b7979b7945e902bb6769c66dba"
+dependencies = [
+ "glommio-cluster-inspect",
+ "http1-core",
+ "journal-core",
+ "raft-fsm",
+ "serde",
+ "serde_json",
+ "spin",
+ "swim-gossip",
+ "tablet-topology",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -378,9 +395,8 @@ dependencies = [
 
 [[package]]
 name = "crdt-core"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5599464bc22758819c947d79ee5834326be6bc009fbc2b1a1fabe040703aad6"
+version = "0.1.1"
+source = "git+https://github.com/slipstreamhq/crdt-core.git?rev=da27f24#da27f2446c14033b06e1ad11be92c7d3ca102f6c"
 
 [[package]]
 name = "credit-flow"
@@ -782,6 +798,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glommio-cluster-inspect"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/cluster-inspect.git?rev=57ba523#57ba5231b5327ca236eab7e5307fe49cf247d9c5"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "glommio-core"
 version = "0.13.0"
 source = "git+https://github.com/glommio/glommio?branch=main#a0908eff29a568d2749a5521b3b7b64960cd65d0"
@@ -848,6 +872,11 @@ dependencies = [
  "tracing",
  "url",
 ]
+
+[[package]]
+name = "http1-core"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/http1-core.git?rev=1a699c6#1a699c6a2d134718397c09468dce35c8c0e12570"
 
 [[package]]
 name = "icu_collections"
@@ -1045,8 +1074,7 @@ dependencies = [
 [[package]]
 name = "journal-core"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d28a65fee9617627d21a6b22d8c5805f1fef47fd32fb135f05dbb3439ea839b"
+source = "git+https://github.com/slipstreamhq/journal-core.git?rev=1a9ab33#1a9ab33f7bcbccd02b0714b3bd8d5a07deff1c5a"
 
 [[package]]
 name = "js-sys"
@@ -1363,8 +1391,7 @@ dependencies = [
 [[package]]
 name = "raft-fsm"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53d8dd23b4bf5a2f0524a60d6a7ad1523843bb152d5029f6f26a1ad28b8afc32"
+source = "git+https://github.com/slipstreamhq/raft-core.git?rev=709e90b#709e90b0354a8d56a05a0380263d8697a199f7eb"
 
 [[package]]
 name = "rand"
@@ -1655,8 +1682,7 @@ dependencies = [
 [[package]]
 name = "swim-gossip"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62f64b3596581825038b1564fa26d9e015d0d9a0e89862ad6e957ce7daab68ff"
+source = "git+https://github.com/slipstreamhq/swim-core.git?rev=a4f8e38#a4f8e3838da78de3da7e815ed74ff4c19ea81836"
 
 [[package]]
 name = "syn"
@@ -1693,9 +1719,8 @@ dependencies = [
 
 [[package]]
 name = "tablet-topology"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcebe5f8757706798464e33d02a44af4d6501b27d1c434725b3143d0943b8652"
+version = "0.1.1"
+source = "git+https://github.com/slipstreamhq/tablet-topology.git?rev=26ac748#26ac74818c5022427770cc5f27610cadc547224c"
 
 [[package]]
 name = "thiserror"
