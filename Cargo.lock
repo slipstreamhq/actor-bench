@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "actor-core"
 version = "0.4.0"
-source = "git+https://github.com/slipstreamhq/actor-core?rev=42eb845#42eb845867145520b7d20ce5e280f8298186c692"
+source = "git+https://github.com/slipstreamhq/actor-core?rev=2a1ab97#2a1ab97ef0772fa4cf2717abb1217f3198209d11"
 dependencies = [
  "cluster-core",
  "crdt-core",
@@ -92,11 +92,12 @@ dependencies = [
  "spin",
  "swim-gossip",
  "tablet-topology",
+ "trace-core",
 ]
 
 [[package]]
 name = "actors-tokio"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "actor-core",
  "loom",
@@ -356,7 +357,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cluster-core"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=53832d1#53832d18c16152d6d12fa4979c9b6d08d50d7fce"
+source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=b372103#b3721031b29a9ecf17a59572d644fcb73c8d1758"
 dependencies = [
  "glommio-cluster-inspect",
  "http1-core",
@@ -756,7 +757,7 @@ checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 [[package]]
 name = "glommio"
 version = "0.13.0"
-source = "git+https://github.com/glommio/glommio?branch=main#a0908eff29a568d2749a5521b3b7b64960cd65d0"
+source = "git+https://github.com/glommio/glommio?branch=main#47be47117cf10d692a5a9e8abb610b73b430ed82"
 dependencies = [
  "ahash",
  "backtrace",
@@ -808,7 +809,7 @@ dependencies = [
 [[package]]
 name = "glommio-core"
 version = "0.13.0"
-source = "git+https://github.com/glommio/glommio?branch=main#a0908eff29a568d2749a5521b3b7b64960cd65d0"
+source = "git+https://github.com/glommio/glommio?branch=main#47be47117cf10d692a5a9e8abb610b73b430ed82"
 dependencies = [
  "futures-lite",
  "intrusive-collections",
@@ -821,7 +822,7 @@ dependencies = [
 [[package]]
 name = "glommio-macros"
 version = "0.13.0"
-source = "git+https://github.com/glommio/glommio?branch=main#a0908eff29a568d2749a5521b3b7b64960cd65d0"
+source = "git+https://github.com/glommio/glommio?branch=main#47be47117cf10d692a5a9e8abb610b73b430ed82"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1828,6 +1829,11 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "trace-core"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/trace-core.git?rev=6c02a55#6c02a558d33401b5a61340e3abfa446a35d01c27"
 
 [[package]]
 name = "tracing"
