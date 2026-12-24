@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "actor-core"
 version = "0.4.0"
-source = "git+https://github.com/slipstreamhq/actor-core.git?rev=70e7a9f#70e7a9f0c7db56c6eec9d6867e3c1c2fb8dc4fbd"
+source = "git+https://github.com/slipstreamhq/actor-core.git?rev=42fafe0#42fafe07bdeaad81ea5ed5e99034c5c19374c0b0"
 dependencies = [
  "cluster-core",
  "crdt-core",
@@ -357,7 +357,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cluster-core"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=86747c2#86747c266670b623446a29a5f93c6aef49b7b55f"
+source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=f7289c1#f7289c1fc2139fae5519dccf969758f178c746cc"
 dependencies = [
  "glommio-cluster-inspect",
  "http1-core",
