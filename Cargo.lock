@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "actor-core"
 version = "0.4.0"
-source = "git+https://github.com/slipstreamhq/actor-core.git?rev=f5a69aa#f5a69aa5f75eaa5869e4b3070621d488ff3b45ef"
+source = "git+https://github.com/slipstreamhq/actor-core.git?rev=c26654c#c26654c58c3f403cce3297786103dd63382a5381"
 dependencies = [
  "cluster-core",
  "crdt-core",
@@ -357,7 +357,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cluster-core"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=981476c#981476cfa6053783d254e91bd6e16a48509f223e"
+source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=3d0e640#3d0e640c0d4663e78bedc8e793e74d10516040a2"
 dependencies = [
  "glommio-cluster-inspect",
  "http1-core",
@@ -877,7 +877,7 @@ dependencies = [
 [[package]]
 name = "http1-core"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/http1-core.git?rev=1a699c6#1a699c6a2d134718397c09468dce35c8c0e12570"
+source = "git+https://github.com/slipstreamhq/http1-core.git?rev=361ab8a#361ab8a7b33e3a2d7fcd891c36aee0c760203ebb"
 
 [[package]]
 name = "icu_collections"
