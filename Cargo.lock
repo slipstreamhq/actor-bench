@@ -80,11 +80,12 @@ dependencies = [
 [[package]]
 name = "actor-core"
 version = "0.4.0"
-source = "git+https://github.com/slipstreamhq/actor-core.git?rev=c26654c#c26654c58c3f403cce3297786103dd63382a5381"
+source = "git+https://github.com/slipstreamhq/actor-core.git?rev=8c3e345#8c3e3457f166509d483742a5d052d222c86ecbc6"
 dependencies = [
  "cluster-core",
  "crdt-core",
  "credit-flow",
+ "dst-sim",
  "journal-core",
  "loom",
  "raft-fsm",
@@ -93,6 +94,7 @@ dependencies = [
  "swim-gossip",
  "tablet-topology",
  "trace-core",
+ "window-core",
 ]
 
 [[package]]
@@ -357,8 +359,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cluster-core"
 version = "0.1.0"
-source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=3d0e640#3d0e640c0d4663e78bedc8e793e74d10516040a2"
+source = "git+https://github.com/slipstreamhq/cluster-core.git?rev=b16b735#b16b735a3634b6443ef3f3c4d6da81120b3e6a05"
 dependencies = [
+ "dst-sim",
  "glommio-cluster-inspect",
  "http1-core",
  "journal-core",
@@ -537,6 +540,11 @@ name = "downcast-rs"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
+
+[[package]]
+name = "dst-sim"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/dst-sim.git?rev=2fdc323#2fdc32343ed5501b82158cdf87ed42381759bd70"
 
 [[package]]
 name = "dyn-clone"
@@ -2032,6 +2040,11 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "window-core"
+version = "0.1.0"
+source = "git+https://github.com/slipstreamhq/window-core.git?rev=bcfe684#bcfe68429421fab18d373e6f8ab799939d0ffa18"
 
 [[package]]
 name = "windows-link"
