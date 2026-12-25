@@ -8,7 +8,7 @@ description = "Process-isolated cross-runtime Rust actor benchmark suite with ha
 publish = false
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "42fafe0", features = ["std"] }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "f5a69aa", features = ["std"] }
 actors-tokio = { path = "../actors-tokio", features = ["stream"] }
 glommio-actors = { path = "../glommio-actors/glommio-actors", features = ["stream"] }
 glommio = { git = "https://github.com/glommio/glommio", branch = "main" }
